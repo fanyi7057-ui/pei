@@ -15,10 +15,10 @@ from patrol_contour_runtime import (
     FixedSpeedController, CornerExitGuard, RingCandidateSearch, PathEstimate, PathSelector, PatrolFileWatcher,
     PatrolTuning, RoundaboutRouter, ExitRouteCommit, RingRouteMemory, observed_route,
     black_usable, road_centerline, road_masks, crop_patrol_frame, path_errors, detect_crosswalk,
-    SearchSideMemory,
+    SearchSideMemory, CrosswalkPreview,
 )
 
-from patrol_dash_entry import DashObservation, detect_vv_dashes, detect_vv_dashes_compatible, match_entry_dashes
+from patrol_dash_entry import DashObservation, detect_vv_dashes, detect_vv_dashes_compatible, match_entry_dashes, ApproachMainTracker
 from patrol_contour_line import (CornerObservation, CornerRingState, debug_draw,
                                  observe_blue_road, observe_corners)
 
@@ -49,6 +49,8 @@ class PatrolVision(base.CourseVision):
         self.entry_sparse_frames = 0
         self.entry_dash_anchor = None
         self.approach_dash_anchor = None
+        self.approach_main_tracker = ApproachMainTracker()
+        self.crosswalk_preview = CrosswalkPreview()
         self.entry_trigger = "none"
         self.exit_commit = ExitRouteCommit()
         self.ring_memory = RingRouteMemory()
@@ -83,6 +85,9 @@ class PatrolVision(base.CourseVision):
     def reset_path(self,preserve_approach=False):
         approach_anchor = getattr(self, "approach_dash_anchor", None) if preserve_approach else None
         self.approach_dash_anchor = approach_anchor
+        if not preserve_approach:
+            self.approach_main_tracker.reset()
+            self.crosswalk_preview.reset()
         self.ring_candidate_search = RingCandidateSearch()
         self.dash_observation = DashObservation()
         self.entry_ready = False
@@ -216,6 +221,14 @@ class PatrolVision(base.CourseVision):
                 self.router.observe_crosswalk_visual_release(detected,now,tuning)
                 crosswalk=detected and (bool(tuning.crosswalk_independent_stop_enabled)
                                           or self.router.crosswalk_armed(now,tuning))
+        preview_allowed=self.router.crosswalk_parking_block_reason(now,tuning)=="armed"
+        preview_hit=False
+        if (preview_allowed and tuning.crosswalk_preview_enabled
+                and tuning.crosswalk_independent_stop_enabled):
+            preview_tuning=replace(tuning,crosswalk_roi_top_ratio=tuning.crosswalk_preview_roi_top_ratio,
+                                   crosswalk_roi_bottom_ratio=tuning.crosswalk_preview_roi_bottom_ratio)
+            preview_hit,_=detect_crosswalk(events,hsv,preview_tuning)
+        self.crosswalk_preview.observe(preview_hit,now,tuning,preview_allowed)
         cue = self.dash_observation
         if self.router.phase in ("SEEK", "APPROACH"):
             if cue.exit_branch.valid and not cue.branch.valid:
@@ -348,13 +361,12 @@ class PatrolVision(base.CourseVision):
             self.entry_sparse_sample = None
             self.entry_dash_anchor = None
         if self.router.phase == "APPROACH":
-            main = self.dash_observation.main
-            branch = self.dash_observation.branch
-            if self.dash_observation.valid and main.route_observed and branch.valid and black.valid:
-                main_distance = max(abs(black.near_error-main.near_error), abs(black.mid_error-main.mid_error))
-                branch_distance = max(abs(black.near_error-branch.near_error), abs(black.mid_error-branch.mid_error))
-                if branch_distance + .06 < main_distance:
-                    black = replace(main, mask=dark, reason="approach_main_dash")
+            main=self.approach_main_tracker.update(self.dash_observation,now,width,height,tuning,events,_white)
+            if main is not None and tuning.black_enabled:
+                black=replace(main,mask=dark,source="black",reason="approach_main_dash")
+                road=PathEstimate(False,reason="approach_main_route_priority")
+        else:
+            self.approach_main_tracker.reset()
         if routing:
             if (self.router.phase == "ENTRY" and road.valid and self.ring_memory.path is not None
                 and self.ring_memory.agrees(road, now, tuning) is not True):
@@ -839,6 +851,10 @@ class PatrolTestNode(base.WheelLegRaceNode):
             self.get_logger().error(f"PATROL_ROUTE_FAULT {router.fault}：不靠超时假装出环，回站立等待人工")
             self._wait_for_operator(router.fault)
             return
+        preview=getattr(self.vision,"crosswalk_preview",None)
+        crosswalk_preview_active=bool(router is not None and preview is not None
+            and router.crosswalk_parking_block_reason(done,tuning)=="armed"
+            and preview.active(done,tuning))
         cue = getattr(self.vision, "dash_observation", None)
         override = router.motion_override(
             done, tuning, getattr(self.vision, "motion_pose", None), path=path,
@@ -942,10 +958,22 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 search_direction=router.entry_search_side
             if search_direction is None and (router is None or router.phase == "SEEK"):
                 search_direction=getattr(self,"_search_side_direction",None)
+            preview_output_limit=None
+            if crosswalk_preview_active:
+                control_tuning=replace(control_tuning,fixed_speed_m_s=min(
+                    control_tuning.fixed_speed_m_s,tuning.crosswalk_preview_speed_m_s))
+                dt=min(.1,max(0.,done-self.patrol_controller.last_time)) if self.patrol_controller.last_time is not None else 1/30
+                preview_output_limit=max(control_tuning.fixed_speed_m_s,
+                                         self._last_command[0]-tuning.linear_accel_m_s2*dt)
             linear, angular, mode = self.patrol_controller.command(path, done, control_tuning,
                 search_direction=search_direction,
                 search_heading_turn=exit_turn,
                 ordinary_guidance=router is None or router.phase == "SEEK")
+            if preview_output_limit is not None:
+                # The baseline's small straight-line boost must not defeat
+                # this speed-only cap. Keep its original deceleration ramp.
+                linear=min(linear,preview_output_limit)
+                self.patrol_controller.last_command=(linear,angular)
             if (router is not None and path.valid
                     and getattr(router, "post_exit_guard_active", None) is not None
                     and router.post_exit_guard_active(done, tuning)
@@ -1034,6 +1062,9 @@ class PatrolTestNode(base.WheelLegRaceNode):
                      far_bend=int(self.patrol_controller.far_bend_visible),
                      bend_slow=int(self.patrol_controller.bend_slow),
                      straight_limited=int(self.patrol_controller.straight_limited),
+                     cw_preview=int(crosswalk_preview_active),
+                     cw_preview_hits=preview.frames if preview is not None else 0,
+                     approach_main_status=getattr(getattr(self.vision,"approach_main_tracker",None),"reason","unavailable"),
                      cw_stripes=getattr(self.vision,"crosswalk_diagnostics",{}).get("stripes",0),
                      cw_good_rows=getattr(self.vision,"crosswalk_diagnostics",{}).get("good_rows",0),
                      cw_hits=router.parking_frames if router is not None else 0,
@@ -1117,6 +1148,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 f"gate_near={getattr(self.vision,'gate_near',0.):.2f} ring_yaw={router.ring_yaw if router is not None else 0.:+.2f} "
                 f"exit_solid={getattr(self.vision,'exit_solid_score',0.):.2f} ring_count={router.completed if router is not None else 0} "
                 f"cw_count={router.crosswalk_count if router is not None else 0} cw_score={getattr(self.vision,'crosswalk_score',0.):.2f} "
+                f"approach_main={getattr(getattr(self.vision,'approach_main_tracker',None),'reason','unavailable')} "
+                f"cw_preview={int(crosswalk_preview_active)} cw_preview_hits={preview.frames if preview is not None else 0} "
                 f"cw_stripes={getattr(self.vision,'crosswalk_diagnostics',{}).get('stripes',0)} "
                 f"cw_hits={router.parking_frames if router is not None and tuning.crosswalk_independent_stop_enabled else router.crosswalk_frames if router is not None else 0} "
                 f"cw_stop_count={router.parking_stop_count if router is not None else 0} "

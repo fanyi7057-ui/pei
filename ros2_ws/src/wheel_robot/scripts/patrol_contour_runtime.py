@@ -289,6 +289,12 @@ class PatrolTuning:
     roundabout_yaw_exit_heading_gain: float = 1.40
     crosswalk_enabled: int = 1
     crosswalk_independent_stop_enabled: int = 0
+    crosswalk_preview_enabled: int = 0
+    crosswalk_preview_speed_m_s: float = 0.20
+    crosswalk_preview_confirm_frames: int = 2
+    crosswalk_preview_roi_top_ratio: float = 0.20
+    crosswalk_preview_roi_bottom_ratio: float = 0.55
+    crosswalk_preview_hold_seconds: float = 0.50
     crosswalk_confirm_frames: int = 2
     crosswalk_min_stripes: int = 4
     crosswalk_good_rows: int = 3
@@ -515,6 +521,17 @@ class PatrolTuning:
                 raise ValueError(f"{name} 必须在(0,1]")
         if not 0 <= self.crosswalk_roi_top_ratio < self.crosswalk_roi_bottom_ratio <= 1:
             raise ValueError("横道ROI必须有序且有面积")
+        if self.crosswalk_preview_enabled not in (0, 1):
+            raise ValueError("crosswalk_preview_enabled must be 0 or 1")
+        if not 0 < self.crosswalk_preview_speed_m_s <= 1.:
+            raise ValueError("crosswalk preview speed must be in (0,1]; the applied cap never exceeds cruise")
+        if not (int(self.crosswalk_preview_confirm_frames)==self.crosswalk_preview_confirm_frames
+                and 2 <= self.crosswalk_preview_confirm_frames <= 10):
+            raise ValueError("crosswalk preview needs 2..10 frames")
+        if not 0 <= self.crosswalk_preview_roi_top_ratio < self.crosswalk_preview_roi_bottom_ratio <= 1:
+            raise ValueError("invalid crosswalk preview ROI")
+        if not 0 < self.crosswalk_preview_hold_seconds <= 1.:
+            raise ValueError("crosswalk preview hold must be in (0,1]")
         if self.crosswalk_independent_stop_enabled not in (0, 1):
             raise ValueError("crosswalk_independent_stop_enabled must be 0 or 1")
         if self.crosswalk_independent_stop_enabled and (
@@ -1565,6 +1582,35 @@ def detect_crosswalk(dark, hsv, tuning, diagnostics=None):
         diagnostics.update(stripes=maximum, good_rows=good)
     score=min(1.,.55*maximum/max(1,tuning.crosswalk_min_stripes)+.45*good/max(1,tuning.crosswalk_good_rows))
     return good>=tuning.crosswalk_good_rows,score
+
+
+class CrosswalkPreview:
+    """Short speed-only preview; never records a zebra or owns steering."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.frames=0
+        self.last_at=None
+        self.until=-math.inf
+
+    def observe(self,detected,now,tuning,allowed):
+        if not (allowed and tuning.crosswalk_enabled and tuning.crosswalk_independent_stop_enabled
+                and tuning.crosswalk_preview_enabled):
+            self.reset()
+            return
+        if self.last_at is not None and now <= self.last_at:
+            return
+        consecutive=self.last_at is not None and now-self.last_at <= tuning.roundabout_path_max_gap_seconds
+        self.frames=(self.frames+1 if consecutive else 1) if detected else 0
+        self.last_at=now
+        if self.frames >= tuning.crosswalk_preview_confirm_frames:
+            self.until=now+tuning.crosswalk_preview_hold_seconds
+
+    def active(self,now,tuning):
+        return bool(tuning.crosswalk_enabled and tuning.crosswalk_independent_stop_enabled
+                    and tuning.crosswalk_preview_enabled and self.last_at is not None
+                    and self.last_at <= now <= self.until)
 
 
 class CourseProgress:

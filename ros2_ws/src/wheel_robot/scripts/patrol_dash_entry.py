@@ -229,3 +229,95 @@ def match_entry_dashes(observation, guide, width, height, tuning):
     observation.entry_match_status="matched_observed_route" if candidate.route_observed else "matched_sparse_branch"
     candidate.route_locked=candidate.route_observed
     return candidate
+
+
+
+class ApproachMainTracker:
+    """Associate currently observed main-chain pixels only during APPROACH."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.path=None
+        self.at=None
+        self.reason="inactive"
+
+    def update(self,observation,now,width,height,tuning,events=None,white=None):
+        if self.at is not None and not 0 <= now-self.at <= tuning.ring_entry_evidence_seconds:
+            self.reset()
+        if observation.reason=="vv_source_gaps_reject":
+            self.reason="source_gap_rejected"
+            return None
+        main=observation.main
+        if self.path is not None and not main.valid and len(observation.block_points)>=3:
+            points=np.array(sorted(observation.block_points,key=lambda p:p[1]))
+            if np.min(np.diff(points[:,1])) >= .035*height:
+                fit=np.polyfit(points[:,1],points[:,0],1)
+                if np.max(np.abs(points[:,0]-np.polyval(fit,points[:,1]))) <= .025*width:
+                    main=_path(points,width,height,tuning,"approach_sparse_main_pixels")
+        usable=(main.valid and main.route_observed and main.points is not None and len(main.points)>=3)
+        if self.path is None:
+            # A previously latched ring cue is not permission to seed from noise.
+            if usable and observation.valid:
+                self.path,self.at=main,now
+                self.reason="observed_main"
+                return main
+            if not (observation.valid and main.valid and main.points is not None and len(main.points)>=3):
+                self.reason="no_main_reference"
+                return None
+        if self.path is not None and usable and (observation.valid or max(
+                abs(main.near_error-self.path.near_error),abs(main.mid_error-self.path.mid_error))
+                <= tuning.roundabout_entry_path_delta):
+            self.path,self.at=main,now
+            self.reason="observed_main"
+            return main
+        # Fork classification may disappear while the straight chain stays
+        # visible. Associate white-sided blocks with the recent main, without
+        # publishing the cached template as a newly observed route.
+        reference=self.path if self.path is not None else main
+        ref=reference.points[np.argsort(reference.points[:,1])]
+        blocks=list(observation.block_points)
+        if events is not None and white is not None:
+            # Near dashes can exceed VV's tiny reference-grid block size.
+            # Keep measured full-resolution centers, still white-sided and
+            # close to the main template; never add synthetic near points.
+            count,_,stats,centers=cv2.connectedComponentsWithStats((events>0).astype(np.uint8),8)
+            for i in range(1,count):
+                x,y,cw,ch,area=stats[i]
+                cx,cy=centers[i]
+                if not (3<=cw<=.22*width and 3<=ch<=.30*height and area>=8 and area>=.20*cw*ch):
+                    continue
+                left,right=int(x)-3,int(x+cw)+2
+                row=int(round(cy))
+                if 0<=left<right<width and white[row,left]>0 and white[row,right]>0:
+                    blocks.append((float(cx),float(cy)))
+        candidates=[]
+        slope=float(np.polyfit(ref[-3:,1],ref[-3:,0],1)[0])
+        for x,y in blocks:
+            if ref[0,1] <= y <= min(height-1,ref[-1,1]+.30*height):
+                predicted=(float(np.interp(y,ref[:,1],ref[:,0])) if y<=ref[-1,1]
+                           else float(ref[-1,0]+slope*(y-ref[-1,1])))
+                dx=abs(x-predicted)
+                if dx <= .06*width:
+                    candidates.append((y,dx,x))
+        bands=[]
+        for candidate in sorted(candidates):
+            if not bands or candidate[0]-bands[-1][0][0] >= .035*height:
+                bands.append([])
+            bands[-1].append(candidate)
+        points=[]
+        for band in bands:
+            ranked=sorted(band,key=lambda p:p[1])
+            if (len(ranked)>1 and ranked[1][1]-ranked[0][1] < .015*width
+                    and abs(ranked[1][2]-ranked[0][2]) > .035*width):
+                continue  # two equally plausible branches: do not guess
+            y,dx,x=ranked[0]
+            points.append((x,y,dx))
+        if len(points)>=3:
+            current=_path(np.array(points)[:,:2],width,height,tuning,"approach_main_tracked_pixels")
+            if current.route_observed:
+                self.path,self.at=current,now
+                self.reason="matched_current_pixels"
+                return current
+        self.reason="no_current_main_pixels"
+        return None

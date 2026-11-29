@@ -610,6 +610,13 @@ patrol_test:
   crosswalk_enabled: 1
   # 普通巡线可独立停车，不伪造环岛凭据；ENTRY/FOLLOW/EXIT仍屏蔽。
   crosswalk_independent_stop_enabled: 1
+  # 前方预检只减速，不停车、不改变方向；连续2帧，证据丢失最多保持0.5秒。
+  crosswalk_preview_enabled: 1
+  crosswalk_preview_speed_m_s: 0.20
+  crosswalk_preview_confirm_frames: 2
+  crosswalk_preview_roi_top_ratio: 0.20
+  crosswalk_preview_roi_bottom_ratio: 0.55
+  crosswalk_preview_hold_seconds: 0.50
   # 连续确认的新帧数，独立停车须至少3帧；增大抗误检，过大高速漏检。不重复计同一旧图。
   crosswalk_confirm_frames: 3
   # 同一横向采样带至少几条相似黑条，独立停车须至少5条；降低更易识别但误判风险增大。
@@ -618,7 +625,7 @@ patrol_test:
   # 至少几条采样带满足横道排列，整数1..40，默认3；减小更快响应，过小误检。
   crosswalk_good_rows: 3
   # 横道观察区域上下界，占裁剪并缩放后图像高度0..1；上小看远、下大覆盖近景，必须top<bottom。
-  crosswalk_roi_top_ratio: 0.35
+  crosswalk_roi_top_ratio: 0.28
   crosswalk_roi_bottom_ratio: 0.90
   # 黑条排列至少横跨ROI宽度比例(0,1]，默认0.35；减小容易发现偏侧横道，也易误判。
   crosswalk_min_span_ratio: 0.35
