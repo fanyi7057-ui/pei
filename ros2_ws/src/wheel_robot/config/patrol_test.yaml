@@ -605,19 +605,21 @@ patrol_test:
   # 上述短恢复的朝向误差增益，rad/s每rad，>0，默认1.40；增大回向快，也更易摆动，仍受显式最大角速度约束。
   roundabout_yaw_exit_heading_gain: 1.40
 
-  # ===== G. 人行横道：合法停车后正常巡线，只屏蔽重复横道，不再盲直行 =====
-  # 0关闭横道任务；1开启，默认1。开启后环岛->横道->下一环岛有明确顺序，不能提前停车。
+  # ===== G. 人行横道：近景五条纹、连续三帧，立即停车3秒后继续巡线 =====
+  # 0关闭横道；1开启。独立停车不要求环岛凭据；环岛完成/终点授权仍按原顺序。
   crosswalk_enabled: 1
-  # 连续确认的新帧数，整数1..20，默认2；增大抗误检，过大高速漏检。不重复计同一旧图。
-  crosswalk_confirm_frames: 2
-  # 同一横向采样带至少几条相似黑条，整数2..12，默认4；降低更易识别但误判风险增大。
+  # 普通巡线可独立停车，不伪造环岛凭据；ENTRY/FOLLOW/EXIT仍屏蔽。
+  crosswalk_independent_stop_enabled: 1
+  # 连续确认的新帧数，独立停车须至少3帧；增大抗误检，过大高速漏检。不重复计同一旧图。
+  crosswalk_confirm_frames: 3
+  # 同一横向采样带至少几条相似黑条，独立停车须至少5条；降低更易识别但误判风险增大。
   # 单根巡线黑线不当横道；还要求黑条间有亮色空隙、宽度相近和覆盖跨度。
-  crosswalk_min_stripes: 4
+  crosswalk_min_stripes: 5
   # 至少几条采样带满足横道排列，整数1..40，默认3；减小更快响应，过小误检。
   crosswalk_good_rows: 3
-  # 横道观察区域上下界，占整图高度0..1；上小看远、下大覆盖近景，必须top<bottom。
-  crosswalk_roi_top_ratio: 0.24
-  crosswalk_roi_bottom_ratio: 0.82
+  # 横道观察区域上下界，占裁剪并缩放后图像高度0..1；上小看远、下大覆盖近景，必须top<bottom。
+  crosswalk_roi_top_ratio: 0.35
+  crosswalk_roi_bottom_ratio: 0.90
   # 黑条排列至少横跨ROI宽度比例(0,1]，默认0.35；减小容易发现偏侧横道，也易误判。
   crosswalk_min_span_ratio: 0.35
   # 本圈确认出环后最少延迟s>=0，默认1.5，两圈独立；失败/超时不发放横道许可。
@@ -634,10 +636,10 @@ patrol_test:
   crosswalk_visual_release_frames: 3
   # 退役兼容条数，V14不使用；真正横道统一用上面的crosswalk_min_stripes。
   crosswalk_visual_release_min_stripes: 5
-  # 第一次横道确认后继续前进m>=0，默认0.25，再停车；增大停更靠后，过大压条纹。
+  # 旧顺序模式的接近距离；独立停车模式确认后直接停车，不使用额外接近距离。
   # 此段保持确认时的朝向，不再被其它黑条牵引；无新鲜odom则角速度0直行。
-  crosswalk_approach_distance_m: 0.25
-  # 第一次横道零轮速停车时长s，0..15，默认3；保持平衡姿态，不关闭底盘。
+  crosswalk_approach_distance_m: 0.0
+  # 每次横道零轮速停车时长s；独立模式须>0，当前3秒，保持平衡姿态。
   crosswalk_stop_seconds: 3.0
   # 停车后的横道任务保护段秒数，0..6，默认3；resume_tracking=1时此段一直正常巡线，仅不再触发横道/下一环。
   # 此时保持正常巡线；只完成该横道收尾，不启动下一环岛，也不重复计数。
@@ -652,7 +654,7 @@ patrol_test:
   # 接近/清线/终点冲线的航向保持增益，rad/s每rad，>=0，默认1.2；增大纠方向快，过大会摆。
   # 受显式max_turn_rad_s约束；无新鲜odom不使用旧偏航，改为角速度0。
   crosswalk_heading_gain: 1.2
-  # 1=第二次合法横道确认后直接距离冲线；0=第二次也停留/收尾后再冲线；都要求两圈凭据齐全。
+  # 独立模式下第二次合法横道也先停车3秒；1停车后冲线，0清线后冲线，仍要求完整凭据。
   finish_after_second_crosswalk: 1
   # 从第二次横道确认位置开始的冲线距离m>=0，默认1.0；期间保持确认朝向、不被条纹带偏，达到后停车。
   second_crosswalk_finish_distance_m: 1.0

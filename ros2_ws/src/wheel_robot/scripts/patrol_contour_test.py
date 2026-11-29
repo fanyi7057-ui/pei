@@ -203,15 +203,19 @@ class PatrolVision(base.CourseVision):
                             and y/height<=base.ROUNDABOUT_EXIT_SOLID_TOP_MAX_RATIO
                             and (y+ch)/height>=base.ROUNDABOUT_EXIT_SOLID_BOTTOM_MIN_RATIO)
         crosswalk=False
+        self.crosswalk_diagnostics={"stripes":0,"good_rows":0}
         if tuning.crosswalk_enabled:
             # Diagnostic preview is independent of task permission. This raw
             # score must NEVER consume a zebra token before this lap's exit.
             visual_release=self.router.crosswalk_visual_release_allowed(now,tuning)
-            if self.router.crosswalk_armed(now,tuning) or visual_release or draw:
+            if (tuning.crosswalk_independent_stop_enabled
+                    or self.router.crosswalk_armed(now,tuning) or visual_release or draw):
                 zebra_tuning=replace(tuning,crosswalk_min_stripes=max(tuning.crosswalk_min_stripes,tuning.crosswalk_visual_release_min_stripes)) if visual_release else tuning
-                detected,self.crosswalk_score=detect_crosswalk(events,hsv,zebra_tuning)
+                detected,self.crosswalk_score=detect_crosswalk(
+                    events,hsv,zebra_tuning,self.crosswalk_diagnostics)
                 self.router.observe_crosswalk_visual_release(detected,now,tuning)
-                crosswalk=detected and self.router.crosswalk_armed(now,tuning)
+                crosswalk=detected and (bool(tuning.crosswalk_independent_stop_enabled)
+                                          or self.router.crosswalk_armed(now,tuning))
         cue = self.dash_observation
         if self.router.phase in ("SEEK", "APPROACH"):
             if cue.exit_branch.valid and not cue.branch.valid:
@@ -849,7 +853,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
             self.get_logger().info(
                 f"RING_ENTRY_END reason={router.ring_release_source} path={path.reason} "
                 f"match={getattr(cue, 'entry_match_status', 'unavailable')}")
-        if (override is not None and tuning.contour_corner_enabled
+        if (override is not None and override[2] == "roundabout_left_acquire"
+                and tuning.contour_corner_enabled
                 and getattr(self.vision, "corner_state", None) is not None
                 and self.vision.corner_state.mode in ("entry_pull", "exit_pull")):
             # The contour corner method owns ring steering during its bounded
@@ -1028,7 +1033,13 @@ class PatrolTestNode(base.WheelLegRaceNode):
                      confidence=path.confidence,cmd_v=linear,cmd_w=angular,far=path.far_error,
                      far_bend=int(self.patrol_controller.far_bend_visible),
                      bend_slow=int(self.patrol_controller.bend_slow),
-                     straight_limited=int(self.patrol_controller.straight_limited)))
+                     straight_limited=int(self.patrol_controller.straight_limited),
+                     cw_stripes=getattr(self.vision,"crosswalk_diagnostics",{}).get("stripes",0),
+                     cw_good_rows=getattr(self.vision,"crosswalk_diagnostics",{}).get("good_rows",0),
+                     cw_hits=router.parking_frames if router is not None else 0,
+                     cw_stop_count=router.parking_stop_count if router is not None else 0,
+                     cw_remaining=router.crosswalk_stop_remaining(done,tuning) if router is not None else 0.,
+                     cw_block=router.crosswalk_parking_block_reason(done,tuning) if router is not None else "no_router"))
             if recorder.error and not getattr(self,"_recorder_error_reported",False):
                 self._recorder_error_reported=True
                 self.get_logger().error("采集已停止，不影响控制："+recorder.error)
@@ -1106,6 +1117,11 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 f"gate_near={getattr(self.vision,'gate_near',0.):.2f} ring_yaw={router.ring_yaw if router is not None else 0.:+.2f} "
                 f"exit_solid={getattr(self.vision,'exit_solid_score',0.):.2f} ring_count={router.completed if router is not None else 0} "
                 f"cw_count={router.crosswalk_count if router is not None else 0} cw_score={getattr(self.vision,'crosswalk_score',0.):.2f} "
+                f"cw_stripes={getattr(self.vision,'crosswalk_diagnostics',{}).get('stripes',0)} "
+                f"cw_hits={router.parking_frames if router is not None and tuning.crosswalk_independent_stop_enabled else router.crosswalk_frames if router is not None else 0} "
+                f"cw_stop_count={router.parking_stop_count if router is not None else 0} "
+                f"cw_remaining={router.crosswalk_stop_remaining(done,tuning) if router is not None else 0.:.2f} "
+                f"cw_parking_block={router.crosswalk_parking_block_reason(done,tuning) if router is not None else 'no_router'} "
                 f"cw_armed={int(router.crosswalk_armed(done,tuning)) if router is not None else 0} "
                 f"cw_block={router.crosswalk_block_reason(done,tuning) if router is not None else 'no_router'} "
                 f"entry_near_frames={router.near_frames if router is not None else 0} "
@@ -1120,7 +1136,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
             labels = [
                 (f"V16 第{router.course.lap+1 if router is not None else 1}圈 {router.phase if router is not None else 'SEEK'}；横道 {router.crosswalk_count if router is not None else 0}/2", (0, 220, 255)),
                 (f"台阶本次跳过；任务{router.task_name if router is not None else 'none'}；环岛凭据{router.course.rings if router is not None else []}", (0,220,255)),
-                (f"横道分数{self.vision.crosswalk_score:.2f}；许可 {router.crosswalk_block_reason(done,tuning)}", (0, 220, 255)),
+                (f"横道 条纹{getattr(self.vision,'crosswalk_diagnostics',{}).get('stripes',0)} 连续{router.parking_frames if router is not None else 0} 剩余{router.crosswalk_stop_remaining(done,tuning) if router is not None else 0.:.1f}s；{router.crosswalk_parking_block_reason(done,tuning) if router is not None else 'no_router'}", (0, 220, 255)),
                 (f"路径：{self.vision.source}  {mode}  可信度{path.confidence:.2f}", (0, 255, 0)),
                 (f"目标{tuning.fixed_speed_m_s:.2f}  输出{linear:.2f}m/s  转向{angular:+.2f}rad/s", (255, 255, 255)),
                 (f"采集{self._capture_fps:.1f} 处理{self._process_fps:.1f} 显示{self._display_fps:.1f}fps 图龄{age*1000:.0f}ms", (255, 255, 255)),

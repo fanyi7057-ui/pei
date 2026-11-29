@@ -288,6 +288,7 @@ class PatrolTuning:
     roundabout_yaw_exit_recovery_seconds: float = 0.80
     roundabout_yaw_exit_heading_gain: float = 1.40
     crosswalk_enabled: int = 1
+    crosswalk_independent_stop_enabled: int = 0
     crosswalk_confirm_frames: int = 2
     crosswalk_min_stripes: int = 4
     crosswalk_good_rows: int = 3
@@ -514,6 +515,12 @@ class PatrolTuning:
                 raise ValueError(f"{name} 必须在(0,1]")
         if not 0 <= self.crosswalk_roi_top_ratio < self.crosswalk_roi_bottom_ratio <= 1:
             raise ValueError("横道ROI必须有序且有面积")
+        if self.crosswalk_independent_stop_enabled not in (0, 1):
+            raise ValueError("crosswalk_independent_stop_enabled must be 0 or 1")
+        if self.crosswalk_independent_stop_enabled and (
+                self.crosswalk_min_stripes < 5 or self.crosswalk_confirm_frames < 3
+                or self.crosswalk_stop_seconds <= 0):
+            raise ValueError("independent zebra parking needs >=5 bars, >=3 frames and positive stop time")
         if self.crosswalk_stop_seconds > 15 or self.crosswalk_clear_seconds > 6:
             raise ValueError("横道停车应在0..15秒，清线在0..6秒")
         for name, lo, hi in (("crosswalk_confirm_frames",1,20),("crosswalk_min_stripes",2,12),("crosswalk_good_rows",1,40)):
@@ -1527,7 +1534,7 @@ def road_centerline(hsv, tuning, seed_x_ratio=None, previous_points=None, previo
                         exit_boundary=exit_boundary)
 
 
-def detect_crosswalk(dark, hsv, tuning):
+def detect_crosswalk(dark, hsv, tuning, diagnostics=None):
     """Multiple regular dark bars with bright gaps; never a lone track line."""
     h,w=dark.shape
     x0,x1=int(.07*w),int(.93*w)
@@ -1539,18 +1546,23 @@ def detect_crosswalk(dark, hsv, tuning):
         delta=np.diff(np.pad(occupied.astype(np.int8),(1,1)))
         starts,ends=np.flatnonzero(delta==1),np.flatnonzero(delta==-1)
         runs=[(int(l),int(r)) for l,r in zip(starts,ends) if 3<=r-l<=.15*w]
+        maximum=max(maximum,len(runs))
         if len(runs)<tuning.crosswalk_min_stripes:
             continue
         widths=np.array([r-l for l,r in runs],dtype=float)
         centers=np.array([(r+l)/2 for l,r in runs])
         if np.ptp(centers)<tuning.crosswalk_min_span_ratio*(x1-x0) or np.std(widths)/np.mean(widths)>.65:
             continue
+        spacing=np.diff(centers)
+        if tuning.crosswalk_independent_stop_enabled and np.std(spacing)/np.mean(spacing) > .55:
+            continue
         gaps=[(r,l) for (_,r),(l,_) in zip(runs,runs[1:]) if l-r>=2]
         bright=[np.mean((hsv[y,x0+l:x0+r,2]>=90)&(hsv[y,x0+l:x0+r,1]<=185)) for l,r in gaps]
         if len(bright)<tuning.crosswalk_min_stripes-1 or np.mean(bright)<.60:
             continue
         good+=1
-        maximum=max(maximum,len(runs))
+    if diagnostics is not None:
+        diagnostics.update(stripes=maximum, good_rows=good)
     score=min(1.,.55*maximum/max(1,tuning.crosswalk_min_stripes)+.45*good/max(1,tuning.crosswalk_good_rows))
     return good>=tuning.crosswalk_good_rows,score
 
@@ -1600,6 +1612,10 @@ class RoundaboutRouter:
         self.evidence=0.
         self.clear_frames=self.path_streak=self.near_frames=self.solid_frames=0
         self.crosswalk_frames=self.crosswalk_count=0
+        self.parking_frames=self.parking_stop_count=0
+        self.parking_observed_at=None
+        self.crosswalk_unordered_stop=False
+        self.crosswalk_finish_pending=False
         self.gate_cleared=self.branch_acquired=False
         self.fault=""
         self.last_pose=None
@@ -1861,6 +1877,8 @@ class RoundaboutRouter:
             self.paused_at=now
         self.last_time=self.last_pose=None
         self.crosswalk_frames=self.near_frames=self.path_streak=0
+        self.parking_frames=0
+        self.parking_observed_at=None
         self.path_stable_since=self.last_path_observation=None
         self.last_path_errors=None
         self.near_seen_at=None
@@ -1909,6 +1927,55 @@ class RoundaboutRouter:
         elapsed=0. if self.started_at is None else now-self.started_at
         return (elapsed>=tuning.roundabout_arm_seconds
                 and self.distance>=tuning.roundabout_arm_distance_m)
+
+    def crosswalk_stop_remaining(self,now,tuning):
+        return max(0.,tuning.crosswalk_stop_seconds-(now-self.phase_at)) if self.phase=="CW_STOP" else 0.
+
+    def crosswalk_parking_block_reason(self,now,tuning):
+        if not tuning.crosswalk_independent_stop_enabled:
+            return self.crosswalk_block_reason(now,tuning)
+        if not tuning.crosswalk_enabled:
+            return "disabled"
+        if self.fault:
+            return "fault"
+        if self.paused_at is not None:
+            return "operator_paused"
+        if self.phase not in ("SEEK", "APPROACH", "SEEK_CROSSWALK"):
+            return self.phase.lower()
+        if now < self.crosswalk_block_until:
+            return "crosswalk_cooldown"
+        if self.started_at is None or self.distance < .02:
+            return "waiting_for_motion"
+        if (self.phase == "SEEK_CROSSWALK" and self.after_ring_at is not None
+                and now-self.after_ring_at < tuning.crosswalk_delay_after_roundabout):
+            return "after_ring_delay"
+        return "armed"
+
+    def _observe_crosswalk_parking(self,detected,now,tuning,command):
+        # Parking is allowed without a ring receipt; course progress is not.
+        eligible=(self.crosswalk_parking_block_reason(now,tuning)=="armed"
+                  and command[0] > 1e-4)
+        consecutive=(self.parking_observed_at is not None
+                     and 0 < now-self.parking_observed_at <= tuning.roundabout_path_max_gap_seconds)
+        if detected and eligible:
+            self.parking_frames=self.parking_frames+1 if consecutive else 1
+        else:
+            self.parking_frames=0
+        self.parking_observed_at=now
+        if self.parking_frames < tuning.crosswalk_confirm_frames:
+            return False
+        ordered=(self.crosswalk_armed(now,tuning) and self.course.confirm_zebra())
+        if ordered:
+            self.crosswalk_count=sum(self.course.zebras)
+            self.last_crosswalk_at=now
+            self.finish_authorized=self.course.finish_allowed
+        self.crosswalk_unordered_stop=not ordered
+        self.crosswalk_finish_pending=bool(ordered and self.finish_authorized
+                                           and tuning.finish_after_second_crosswalk)
+        self.parking_stop_count+=1
+        self.entry_search_until=0.
+        self._phase("CW_STOP",now)
+        return True
 
     def crosswalk_block_reason(self,now,tuning):
         if not tuning.crosswalk_enabled:
@@ -2134,6 +2201,10 @@ class RoundaboutRouter:
             else:
                 self.fault="roundabout_route_timeout"
             return
+        if (tuning.crosswalk_independent_stop_enabled and self.phase != "CW_STOP"
+                and self._observe_crosswalk_parking(crosswalk,now,tuning,command)):
+            self.heading_target=pose[2] if pose is not None else None
+            return
         if self.phase in ("CW_APPROACH","FINISH_RUN") and age>=tuning.crosswalk_task_max_seconds:
             self.fault="crosswalk_motion_timeout"
             return
@@ -2165,7 +2236,7 @@ class RoundaboutRouter:
             if (age>=tuning.roundabout_rearm_seconds
                     and self.phase_distance>=tuning.roundabout_rearm_distance_m and self.gate_cleared):
                 self._phase("SEEK",now)
-        elif self.phase=="SEEK_CROSSWALK":
+        elif self.phase=="SEEK_CROSSWALK" and not tuning.crosswalk_independent_stop_enabled:
             if self.crosswalk_observed_at is not None and not 0<now-self.crosswalk_observed_at<=tuning.roundabout_path_max_gap_seconds:
                 self.crosswalk_frames=0
             self.crosswalk_frames=self.crosswalk_frames+1 if self.crosswalk_armed(now,tuning) and crosswalk else 0
@@ -2185,7 +2256,21 @@ class RoundaboutRouter:
         elif self.phase=="CW_STOP":
             if age>=tuning.crosswalk_stop_seconds:
                 self.crosswalk_block_until=now+tuning.crosswalk_ignore_after_stop_seconds
-                self._phase("CW_CLEAR",now)
+                self.parking_frames=0
+                self.parking_observed_at=None
+                if self.crosswalk_unordered_stop:
+                    self.crosswalk_unordered_stop=False
+                    # Parking must not consume a ring search budget.
+                    for name in ("started_at", "retry_started_at"):
+                        if getattr(self,name) is not None:
+                            setattr(self,name,getattr(self,name)+age)
+                    self.navigation_reset_serial+=1
+                    self._phase("SEEK",now)
+                elif self.crosswalk_finish_pending:
+                    self.crosswalk_finish_pending=False
+                    self._phase("FINISH_RUN",now)
+                else:
+                    self._phase("CW_CLEAR",now)
         elif self.phase=="CW_CLEAR":
             if age>=tuning.crosswalk_clear_seconds:
                 # This is the ONLY normal release of the next-ring token.
