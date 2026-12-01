@@ -60,6 +60,9 @@ class PatrolTuning:
     search_hard_max_seconds: float = 8.0
     search_hard_max_distance_m: float = 2.6
     ring_entry_advance_m: float = 0.12
+    ring_approach_handoff_enabled: int = 0
+    ring_approach_main_hold_seconds: float = 0.30
+    ring_approach_recovery_speed_m_s: float = 0.15
     ring_entry_approach_max_m: float = 0.60
     # 2026-11-23：有的入环位姿根本没有“分叉左支”，只有一条向左弯的主虚线链
     # （vv main valid、branch=0）。允许主链连续左弯作为探左证据，否则环岛永远
@@ -395,6 +398,12 @@ class PatrolTuning:
         for name in ("search_degraded_enabled", "roundabout_heading_enabled", "roundabout_scale_tracking_turn", "crosswalk_resume_tracking", "roundabout_entry_branch_rearm_enabled", "ring_entry_probe_extend_enabled"):
             if getattr(self,name) not in (0,1):
                 raise ValueError(f"{name} 必须为0或1")
+        if self.ring_approach_handoff_enabled not in (0,1):
+            raise ValueError("ring_approach_handoff_enabled must be 0 or 1")
+        if not 0 < self.ring_approach_main_hold_seconds <= .5:
+            raise ValueError("approach main hold must be in (0,0.5]")
+        if not 0 < self.ring_approach_recovery_speed_m_s <= self.search_recovery_speed_m_s:
+            raise ValueError("approach recovery speed exceeds approach speed")
         if not (0 < self.ring_dash_recovery_speed_m_s <= self.search_recovery_speed_m_s):
             raise ValueError("ring dash recovery speed exceeds approach speed")
         if not (0 < self.ring_dash_recovery_turn_rad_s <= self.max_turn_rad_s):
@@ -2068,7 +2077,7 @@ class RoundaboutRouter:
     def crosswalk_armed(self,now,tuning):
         return self.crosswalk_block_reason(now,tuning)=="armed"
 
-    def _observe_vv_entry(self,cue,now,tuning,elapsed,travel,command):
+    def _observe_vv_entry(self,cue,now,tuning,elapsed,travel,command,entry_ready=False):
         """Latch one dash frame, follow current route for distance, then LEFT probe."""
         if self.vv_last_at is not None and now<=self.vv_last_at:
             return
@@ -2100,7 +2109,7 @@ class RoundaboutRouter:
                                              else "vv_latched_advance_current_route")
             return
         if self.phase=="APPROACH":
-            if hit and entry_branch is not None and entry_branch.valid:
+            if (hit or (tuning.ring_approach_handoff_enabled and entry_ready)) and entry_branch is not None and entry_branch.valid:
                 self.entry_left_seen_at = now
             # Some entry poses show only a left-curving MAIN dash chain (no fork
             # branch at all). Accept it as probe evidence after a few continuous
@@ -2123,6 +2132,8 @@ class RoundaboutRouter:
             left_ready = ((self.entry_left_seen_at is not None
                            and 0 <= now-self.entry_left_seen_at <= tuning.ring_entry_evidence_seconds)
                           or self.entry_main_curve_frames >= tuning.ring_entry_main_curve_frames)
+            if tuning.ring_approach_handoff_enabled:
+                left_ready=left_ready and entry_ready
             if moving and distance_ready and left_ready and advance <= tuning.ring_entry_approach_max_m:
                 deadline = self.ring_deadline(tuning)
                 self.entry_started_in_grace = deadline is not None and deadline <= now < deadline+1.20
@@ -2149,7 +2160,9 @@ class RoundaboutRouter:
             elif advance >= tuning.ring_entry_approach_max_m:
                 self._release_ring(now,tuning,"entry_approach_distance_limit")
             elif distance_ready:
-                self.entry_detection_reason="vv_wait_diverging_left_branch"
+                self.entry_detection_reason=("vv_wait_current_entry_pixels"
+                    if tuning.ring_approach_handoff_enabled and not entry_ready
+                    else "vv_wait_diverging_left_branch")
             else:
                 self.entry_detection_reason="vv_advancing_current_route"
 
@@ -2262,7 +2275,7 @@ class RoundaboutRouter:
         self.gate_cleared|=self.clear_frames>=tuning.roundabout_path_confirm_frames
 
         if self.phase in ("SEEK","APPROACH") and tuning.roundabout_enabled:
-            self._observe_vv_entry(dash_cue,now,tuning,dt,travel,command)
+            self._observe_vv_entry(dash_cue,now,tuning,dt,travel,command,entry_ready)
         elif self.phase=="FOLLOW":
             actual=self.measured_turn.fresh(now,tuning) and tuning.roundabout_heading_enabled
             turn_progress=self.measured_turn.angle if actual else self.ring_yaw
@@ -2702,6 +2715,62 @@ class SearchSideMemory:
         if (not path.valid and self.side and 0<=now-self.at<=self.window):
             return self.side
         return None
+
+
+class ApproachMainRecovery:
+    """Main-route recovery before entry; never authorizes a blind left probe."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.last_main_at=None
+        self.turn=0.
+        self.missing_since=None
+        self.active=False
+        self.good_frames=0
+        self.reason="inactive"
+
+    @staticmethod
+    def trusted_main(path):
+        return (path.valid and path.source=="black" and path.reason=="approach_main_dash"
+                and path.route_observed and not path.rescue and not path.handoff)
+
+    def observe(self,path,phase,now,tuning):
+        if not tuning.ring_approach_handoff_enabled or phase not in ("SEEK","APPROACH"):
+            self.reset()
+            return False
+        if phase=="APPROACH":
+            if self.trusted_main(path):
+                self.last_main_at=now
+                # Geometry of this main route, never a previous search command.
+                self.turn=float(np.clip(-tuning.steering_gain*path.error,
+                                        -tuning.ring_dash_recovery_turn_rad_s,
+                                        tuning.ring_dash_recovery_turn_rad_s))
+                self.missing_since=None
+                self.active=False
+                self.reason="tracking_main"
+                return False
+            if self.missing_since is None:
+                self.missing_since=now
+            self.active=True
+            self.good_frames=0
+            expired=now-self.missing_since>=tuning.ring_approach_main_hold_seconds
+            self.reason="main_lost_release" if expired else "main_gap_bridge"
+            return expired
+        if self.active:
+            fresh=(path.valid and path.route_observed and not path.rescue and not path.handoff)
+            self.good_frames=self.good_frames+1 if fresh else 0
+            if self.good_frames>=tuning.reacquire_confirm_frames:
+                self.reset()
+        return False
+
+    def correction(self,now,tuning):
+        if self.last_main_at is None:
+            return 0.
+        age=now-self.last_main_at
+        if not 0<=age<tuning.ring_approach_main_hold_seconds:
+            return 0.
+        return self.turn*(1.-age/tuning.ring_approach_main_hold_seconds)
 
 
 class FixedSpeedController:

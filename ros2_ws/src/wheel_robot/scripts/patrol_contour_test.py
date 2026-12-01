@@ -15,10 +15,10 @@ from patrol_contour_runtime import (
     FixedSpeedController, CornerExitGuard, RingCandidateSearch, PathEstimate, PathSelector, PatrolFileWatcher,
     PatrolTuning, RoundaboutRouter, ExitRouteCommit, RingRouteMemory, observed_route,
     black_usable, road_centerline, road_masks, crop_patrol_frame, path_errors, detect_crosswalk,
-    SearchSideMemory, CrosswalkPreview,
+    SearchSideMemory, CrosswalkPreview, ApproachMainRecovery,
 )
 
-from patrol_dash_entry import DashObservation, detect_vv_dashes, detect_vv_dashes_compatible, match_entry_dashes, ApproachMainTracker
+from patrol_dash_entry import DashObservation, detect_vv_dashes, detect_vv_dashes_compatible, match_entry_dashes, ApproachMainTracker, current_entry_branch
 from patrol_contour_line import (CornerObservation, CornerRingState, debug_draw,
                                  observe_blue_road, observe_corners)
 
@@ -230,17 +230,23 @@ class PatrolVision(base.CourseVision):
             preview_hit,_=detect_crosswalk(events,hsv,preview_tuning)
         self.crosswalk_preview.observe(preview_hit,now,tuning,preview_allowed)
         cue = self.dash_observation
+        if tuning.ring_approach_handoff_enabled and self.router.phase in ("SEEK","APPROACH"):
+            branch=current_entry_branch(cue,self.approach_dash_anchor,now,width,height,tuning)
+            self.entry_ready=branch is not None and branch.valid
+            if self.entry_ready:
+                cue.branch=branch
         if self.router.phase in ("SEEK", "APPROACH"):
             if cue.exit_branch.valid and not cue.branch.valid:
                 self.approach_dash_anchor = None
-            elif cue.branch.valid and cue.branch.points is not None and len(cue.branch.points) >= 2:
+            elif (cue.branch.valid and cue.branch.points is not None and len(cue.branch.points) >= 2
+                  and (not tuning.ring_approach_handoff_enabled or self.entry_ready)):
                 self.approach_dash_anchor = (now, cue.branch)
             elif (self.approach_dash_anchor is not None
                   and not 0 <= now-self.approach_dash_anchor[0] <= tuning.ring_entry_evidence_seconds):
                 self.approach_dash_anchor = None
         self.router.observe(gate,self.gate_score,now,tuning,self.motion_command,self.motion_pose,
                             gate_near=self.gate_near,exit_solid=exit_solid,crosswalk=crosswalk,gate_tracked=self.gate_tracked,
-                            heading=self.motion_heading,dash_cue=self.dash_observation)
+                            heading=self.motion_heading,dash_cue=self.dash_observation,entry_ready=self.entry_ready)
         if navigation_serial!=self.router.navigation_reset_serial:
             self.reset_path()
             self.ring_memory.reset()
@@ -253,7 +259,9 @@ class PatrolVision(base.CourseVision):
             # Keep a recent measured left branch through the control-phase
             # reset; its timestamp is not refreshed by a missing frame.
             approach_anchor = self.approach_dash_anchor
+            entry_pixels_ready=self.entry_ready
             self.reset_path()
+            self.entry_ready=entry_pixels_ready
             self.dash_observation=cue  # retain this fresh frame for diagnostics
             if entry.valid and entry.points is not None and len(entry.points) >= 2:
                 self.entry_dash_anchor = (now, entry)
@@ -365,6 +373,8 @@ class PatrolVision(base.CourseVision):
             if main is not None and tuning.black_enabled:
                 black=replace(main,mask=dark,source="black",reason="approach_main_dash")
                 road=PathEstimate(False,reason="approach_main_route_priority")
+        elif tuning.ring_approach_handoff_enabled and self.router.phase=="SEEK":
+            self.approach_main_tracker.expire(now,tuning)
         else:
             self.approach_main_tracker.reset()
         if routing:
@@ -729,6 +739,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
     def _wait_for_operator(self, reason):
         self._publish_zero()
         self.patrol_controller.reset()
+        if hasattr(self,"_approach_recovery"):
+            self._approach_recovery.reset()
         self.vision.reset_path()
         router=getattr(self.vision,"router",None)
         if router is not None:
@@ -785,6 +797,12 @@ class PatrolTestNode(base.WheelLegRaceNode):
         """
         router = getattr(self.vision, "router", None)
         if router is not None and router.phase != "SEEK":
+            if (router.phase=="APPROACH" and self.patrol_tuning.ring_approach_handoff_enabled
+                    and ApproachMainRecovery.trusted_main(path)):
+                memory=getattr(self,"_search_side_memory",None)
+                if memory is None:
+                    memory=self._search_side_memory=SearchSideMemory()
+                memory.update(path,now)
             self._search_side_direction = None
             return
         memory = getattr(self, "_search_side_memory", None)
@@ -834,6 +852,13 @@ class PatrolTestNode(base.WheelLegRaceNode):
         path = self.vision.estimate(frame, tuning, now, draw=draw)
         done = time.monotonic()
         self._remember_search_side(path, done)
+        if not hasattr(self,"_approach_recovery"):
+            self._approach_recovery=ApproachMainRecovery()
+        approach_guard=self._approach_recovery
+        if router is not None and approach_guard.observe(path,router.phase,done,tuning):
+            router._release_ring(done,tuning,"approach_main_lost")
+            if hasattr(self.vision,"reset_path"):
+                self.vision.reset_path(preserve_approach=True)
         if router is not None and router.phase != route_before:
             self.get_logger().warn(f"ROUTE 阶段 {route_before}->{router.phase}；任务={router.task_name}，台阶位置={router.course.steps}，环岛凭据={router.course.rings}，横道凭据={router.course.zebras}；左路线锁定={int(router.left_lock)}，视觉完成环岛={router.completed}，时间释放={router.timed_releases}，来源={router.ring_release_source}")
         if router is not None and router.navigation_reset_serial!=getattr(self,"_navigation_reset_seen",0):
@@ -968,7 +993,20 @@ class PatrolTestNode(base.WheelLegRaceNode):
             linear, angular, mode = self.patrol_controller.command(path, done, control_tuning,
                 search_direction=search_direction,
                 search_heading_turn=exit_turn,
-                ordinary_guidance=router is None or router.phase == "SEEK")
+                ordinary_guidance=router is None or router.phase == "SEEK" or (
+                    tuning.ring_approach_handoff_enabled and router.phase=="APPROACH"
+                    and approach_guard.trusted_main(path)))
+            approach_missing=(router is not None and approach_guard.active and (
+                router.phase=="APPROACH" or (router.phase=="SEEK" and (
+                    not path.valid or path.rescue or path.handoff))))
+            if approach_missing and not self.patrol_controller.fault_latched:
+                linear=min(linear,tuning.ring_approach_recovery_speed_m_s)
+                angular=approach_guard.correction(done,tuning)
+                self.patrol_controller.last_command=(linear,angular)
+                self.patrol_controller.last_good_turn=angular
+                self.patrol_controller.last_curve_at=-float("inf")
+                self.patrol_controller.search_turn_goal=angular
+                mode="approach_main_recovery"
             if preview_output_limit is not None:
                 # The baseline's small straight-line boost must not defeat
                 # this speed-only cap. Keep its original deceleration ramp.
@@ -983,6 +1021,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 angular = tuning.roundabout_post_exit_left_limit_rad_s
                 self.patrol_controller.last_command = (linear, angular)
             planned_target=min(control_tuning.fixed_speed_m_s,control_tuning.search_degraded_speed_m_s) if self.patrol_controller.degraded else control_tuning.fixed_speed_m_s
+            if approach_missing:
+                planned_target=min(planned_target,tuning.ring_approach_recovery_speed_m_s)
         in_ring = router is not None and router.phase in ("ENTRY", "FOLLOW")
         if router is not None and router.phase == "ENTRY":
             entry_session = (id(router), router.phase_at)
@@ -1065,6 +1105,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
                      cw_preview=int(crosswalk_preview_active),
                      cw_preview_hits=preview.frames if preview is not None else 0,
                      approach_main_status=getattr(getattr(self.vision,"approach_main_tracker",None),"reason","unavailable"),
+                     approach_recovery=approach_guard.reason,
+                     entry_pixels=getattr(cue,"entry_match_status","unavailable"),
                      cw_stripes=getattr(self.vision,"crosswalk_diagnostics",{}).get("stripes",0),
                      cw_good_rows=getattr(self.vision,"crosswalk_diagnostics",{}).get("good_rows",0),
                      cw_hits=router.parking_frames if router is not None else 0,
@@ -1149,6 +1191,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 f"exit_solid={getattr(self.vision,'exit_solid_score',0.):.2f} ring_count={router.completed if router is not None else 0} "
                 f"cw_count={router.crosswalk_count if router is not None else 0} cw_score={getattr(self.vision,'crosswalk_score',0.):.2f} "
                 f"approach_main={getattr(getattr(self.vision,'approach_main_tracker',None),'reason','unavailable')} "
+                f"approach_recovery={approach_guard.reason} entry_pixels={getattr(cue,'entry_match_status','unavailable')} "
                 f"cw_preview={int(crosswalk_preview_active)} cw_preview_hits={preview.frames if preview is not None else 0} "
                 f"cw_stripes={getattr(self.vision,'crosswalk_diagnostics',{}).get('stripes',0)} "
                 f"cw_hits={router.parking_frames if router is not None and tuning.crosswalk_independent_stop_enabled else router.crosswalk_frames if router is not None else 0} "

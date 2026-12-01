@@ -232,6 +232,20 @@ def match_entry_dashes(observation, guide, width, height, tuning):
 
 
 
+def current_entry_branch(observation,anchor,now,width,height,tuning):
+    """Fresh fork pixels or a fresh match; a timestamp alone is insufficient."""
+    branch=observation.branch
+    if branch.valid and branch.points is not None:
+        points=np.asarray(branch.points)
+        if len(points)>=2 and np.isfinite(points).all() and np.ptp(points[:,1])>=.10*height:
+            observation.entry_match_status="current_fork_pixels"
+            return branch
+    if anchor is not None and 0<=now-anchor[0]<=tuning.ring_entry_evidence_seconds:
+        return match_entry_dashes(observation,anchor[1],width,height,tuning)
+    observation.entry_match_status="no_current_entry_pixels"
+    return None
+
+
 class ApproachMainTracker:
     """Associate currently observed main-chain pixels only during APPROACH."""
     def __init__(self):
@@ -242,9 +256,12 @@ class ApproachMainTracker:
         self.at=None
         self.reason="inactive"
 
-    def update(self,observation,now,width,height,tuning,events=None,white=None):
+    def expire(self,now,tuning):
         if self.at is not None and not 0 <= now-self.at <= tuning.ring_entry_evidence_seconds:
             self.reset()
+
+    def update(self,observation,now,width,height,tuning,events=None,white=None):
+        self.expire(now,tuning)
         if observation.reason=="vv_source_gaps_reject":
             self.reason="source_gap_rejected"
             return None

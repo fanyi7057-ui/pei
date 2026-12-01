@@ -158,6 +158,10 @@ patrol_test:
   # 车随后回正、错过横向支线。先只延后探左起点（保持左探1.2rad/s），验证“偏转过早”。
   # 若25cm后变成压过支线，再把本值调回0.18~0.20；接近上限0.60。
   ring_entry_advance_m: 0.25
+  # 接近阶段丢主链不直接启动左搜索；新像素支持后才交给入环控制。
+  ring_approach_handoff_enabled: 1
+  ring_approach_main_hold_seconds: 0.30
+  ring_approach_recovery_speed_m_s: 0.15
   # Maximum approach distance from the same latch point. No left probe without a confirmed fork.
   ring_entry_approach_max_m: 0.90
   # 2026-11-23：入环位姿可能没有分叉左支，只有向左弯的主虚线链；允许主链连续左弯
