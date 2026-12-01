@@ -195,19 +195,11 @@ def _corner_candidates(left, right, width, height, tuning):
 
 
 def _blue_runs(row, width):
-    runs = []
-    x = 0
-    min_run = max(2, int(.008 * width))
-    while x < width:
-        if row[x]:
-            s = x
-            while x < width and row[x]:
-                x += 1
-            if x - s >= min_run:
-                runs.append((s, x - 1))
-        else:
-            x += 1
-    return runs
+    occupied=np.asarray(row[:width],dtype=bool)
+    edges=np.diff(np.pad(occupied.astype(np.int8),(1,1)))
+    starts,ends=np.flatnonzero(edges==1),np.flatnonzero(edges==-1)
+    min_run=max(2,int(.008*width))
+    return [(int(a),int(b-1)) for a,b in zip(starts,ends) if b-a>=min_run]
 
 
 def _blue_boundaries(blue, width, height, prior_width, ref_x=None):
@@ -280,9 +272,9 @@ def _blue_boundaries(blue, width, height, prior_width, ref_x=None):
     return left, right, center, stats
 
 
-def observe_blue_road(hsv, tuning, prior_width=None, ref_points=None) -> CornerObservation:
+def observe_blue_road(hsv, tuning, prior_width=None, ref_points=None, masks=None) -> CornerObservation:
     height, width = hsv.shape[:2]
-    blue, _white = road_masks(hsv, tuning)
+    blue, _white = road_masks(hsv, tuning) if masks is None else masks
     ref_x = None
     if ref_points is not None:
         pts = np.asarray(ref_points, dtype=float).reshape(-1, 2)

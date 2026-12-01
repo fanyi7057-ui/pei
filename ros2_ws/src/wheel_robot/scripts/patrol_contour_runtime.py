@@ -20,6 +20,7 @@ import yaml
 class PatrolTuning:
     enabled: int = 1
     fixed_speed_m_s: float = 0.65
+    pre_loss_bend_enabled: int = 0
     steering_gain: float = 1.08
     steering_kd: float = 0.018
     error_filter_alpha: float = 0.48
@@ -398,6 +399,8 @@ class PatrolTuning:
         for name in ("search_degraded_enabled", "roundabout_heading_enabled", "roundabout_scale_tracking_turn", "crosswalk_resume_tracking", "roundabout_entry_branch_rearm_enabled", "ring_entry_probe_extend_enabled"):
             if getattr(self,name) not in (0,1):
                 raise ValueError(f"{name} 必须为0或1")
+        if self.pre_loss_bend_enabled not in (0,1):
+            raise ValueError("pre_loss_bend_enabled must be 0 or 1")
         if self.ring_approach_handoff_enabled not in (0,1):
             raise ValueError("ring_approach_handoff_enabled must be 0 or 1")
         if not 0 < self.ring_approach_main_hold_seconds <= .5:
@@ -2771,6 +2774,53 @@ class ApproachMainRecovery:
         if not 0<=age<tuning.ring_approach_main_hold_seconds:
             return 0.
         return self.turn*(1.-age/tuning.ring_approach_main_hold_seconds)
+
+
+class PreLossBendControl:
+    """Current near/mid/far evidence only; no lost-line search changes."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.prebrake=False
+        self.reversal=False
+        self.side=0
+        self.frames=0
+        self.at=None
+
+    def observe(self,path,now,tuning,allowed):
+        trusted=(allowed and tuning.pre_loss_bend_enabled and path.valid
+                 and path.source=="black" and path.route_observed
+                 and not path.rescue and not path.handoff
+                 and path.confidence>=tuning.corner_full_confidence)
+        if not trusted:
+            self.reset()
+            return
+        ys=path.points[:,1] if path.points is not None else ()
+        visible=len(ys)>=3 and min(ys)<=.55*max(ys)
+        self.prebrake=bool(visible and abs(path.far_error)>=tuning.corner_start_error
+                           and abs(path.far_error-path.mid_error)>=.15
+                           and path.far_error*path.mid_error>0)
+        curved=(abs(path.mid_error-path.near_error)>=.12
+                or abs(path.far_error-path.mid_error)>=.15)
+        side=(-1 if path.near_error>0 else 1) if (curved and abs(path.near_error)>=.15
+                 and path.near_error*path.mid_error>0) else 0
+        consecutive=(self.at is not None and 0<now-self.at<=tuning.roundabout_path_max_gap_seconds)
+        self.frames=self.frames+1 if side and side==self.side and consecutive else int(bool(side))
+        self.side,self.at=side,now
+        self.reversal=self.frames>=2
+
+    def unwind(self,previous,target,issued,dt,tuning):
+        # Spend time braking the old turn before building the opposite turn;
+        # only strong consecutive current curve geometry permits the crossing.
+        if not self.reversal or previous*target>=0 or target*self.side<=0:
+            return issued
+        rate=max(tuning.unwind_angular_accel_rad_s2,tuning.corner_angular_accel_rad_s2)
+        remaining=dt-abs(previous)/rate
+        if remaining<=0:
+            return issued
+        return float(np.clip(np.sign(target)*min(abs(target),
+            tuning.corner_angular_accel_rad_s2*remaining),-tuning.max_turn_rad_s,tuning.max_turn_rad_s))
 
 
 class FixedSpeedController:

@@ -15,7 +15,7 @@ from patrol_contour_runtime import (
     FixedSpeedController, CornerExitGuard, RingCandidateSearch, PathEstimate, PathSelector, PatrolFileWatcher,
     PatrolTuning, RoundaboutRouter, ExitRouteCommit, RingRouteMemory, observed_route,
     black_usable, road_centerline, road_masks, crop_patrol_frame, path_errors, detect_crosswalk,
-    SearchSideMemory, CrosswalkPreview, ApproachMainRecovery,
+    SearchSideMemory, CrosswalkPreview, ApproachMainRecovery, PreLossBendControl,
 )
 
 from patrol_dash_entry import DashObservation, detect_vv_dashes, detect_vv_dashes_compatible, match_entry_dashes, ApproachMainTracker, current_entry_branch
@@ -148,6 +148,8 @@ class PatrolVision(base.CourseVision):
         self._snapshot_worker.start()
 
     def estimate(self, frame, tuning, now, draw=False):
+        self.stage_ms={}
+        stage_at=time.perf_counter()
         release_before=self.router.release_serial
         if self.router.paused_at is not None and self.ring_memory.at is not None:
             # Operator pause freezes task-relative memory age too; the NEW
@@ -176,6 +178,8 @@ class PatrolVision(base.CourseVision):
         guard = cv2.dilate(blue, np.ones((3, 3), np.uint8))
         dark[guard > 0] = 0
         events[guard > 0] = 0
+        self.stage_ms["mask_ms"]=(time.perf_counter()-stage_at)*1000
+        stage_at=time.perf_counter()
         gate, self.gate_score = False, 0.
         self.gate_tracked=False
         self.gate_chain_count=0
@@ -280,6 +284,8 @@ class PatrolVision(base.CourseVision):
         if not self.router.ring_tracking and self.router.phase != "APPROACH":
             self.ring_memory.reset()
         self.ring_phase=self.router.phase
+        self.stage_ms["events_ms"]=(time.perf_counter()-stage_at)*1000
+        stage_at=time.perf_counter()
         black = PathEstimate(False, reason="black_disabled")
         if tuning.black_enabled:
             if self.last_black_at is not None and now-self.last_black_at >= tuning.loss_hold_seconds:
@@ -303,6 +309,8 @@ class PatrolVision(base.CourseVision):
             black.route_observed=observed_route(black,width,height,tuning)
             if black.valid and not black.rescue and black.confidence >= tuning.black_min_confidence:
                 self.last_black_errors=(black.near_error, black.mid_error)
+        self.stage_ms["black_ms"]=(time.perf_counter()-stage_at)*1000
+        stage_at=time.perf_counter()
         road = PathEstimate(False, reason="contour_not_needed")
         # While returning from road fallback, compute both until black is
         # confirmed. Sample measured dual-edge width at a low rate while
@@ -335,6 +343,8 @@ class PatrolVision(base.CourseVision):
                 # Single-edge continuation NEVER renews the width deadline.
                 self.road_widths = road.widths.copy()
                 self.last_dual_at = now
+        self.stage_ms["road_ms"]=(time.perf_counter()-stage_at)*1000
+        stage_at=time.perf_counter()
         entry_guide = None
         if self.router.phase == "ENTRY":
             branch = self.dash_observation.branch
@@ -462,6 +472,8 @@ class PatrolVision(base.CourseVision):
             for candidate in (black, road):
                 if candidate.valid:
                     candidate.error = float(np.clip(candidate.near_error+tuning.roundabout_heading_gain*(candidate.mid_error-candidate.near_error), -1., 1.))
+        self.stage_ms["route_ms"]=(time.perf_counter()-stage_at)*1000
+        stage_at=time.perf_counter()
         self.black_estimate, self.road_estimate = black, road
         black_ok = bool(black.valid and not black.rescue
                         and black.confidence >= tuning.black_min_confidence)
@@ -472,7 +484,7 @@ class PatrolVision(base.CourseVision):
             # frame dropped the control loop from ~24fps to ~12fps on
             # 2026-11-17 19:50 and the car could no longer turn in time.
             need = (tuning.contour_corner_enabled or not black_ok
-                    or (self.last_black_at is not None and now - self.last_black_at < .60))
+                    or self.contour_takeover_since is not None)
             if need and now - self._last_contour_at >= tuning.contour_update_seconds:
                 ref_points = None
                 if self.last_black_errors is not None:
@@ -482,7 +494,7 @@ class PatrolVision(base.CourseVision):
                         [width * .5 + self.last_black_errors[1] * width * .5,
                          tuning.road_mid_y_ratio * height],
                     ])
-                corner_obs = observe_blue_road(hsv, tuning, self.contour_prior_width, ref_points)
+                corner_obs = observe_blue_road(hsv, tuning, self.contour_prior_width, ref_points, masks=(blue,_white))
                 self._contour_cache = corner_obs
                 self._last_contour_at = now
                 self.corner_observation = corner_obs
@@ -495,9 +507,12 @@ class PatrolVision(base.CourseVision):
                              <= tuning.contour_takeover_agree_delta)
                     self.corner_state.update(corner_obs, now, tuning, black_ok, agree)
             else:
-                corner_obs = self._contour_cache
+                corner_obs = (self._contour_cache if now-self._last_contour_at
+                              <= tuning.contour_takeover_max_gap_seconds else None)
         else:
             self.corner_observation = CornerObservation()
+        self.stage_ms["contour_ms"]=(time.perf_counter()-stage_at)*1000
+        stage_at=time.perf_counter()
         committed=self.exit_commit.select(black,road,now,self.motion_command[0],tuning)
         if committed is None:
             chosen, self.source = self.selector.select(black, road, now, tuning)
@@ -558,6 +573,8 @@ class PatrolVision(base.CourseVision):
             order = np.argsort(chosen.points[:, 1])
             self.seed_x_ratio = float(np.clip(np.interp(tuning.road_near_y_ratio*height,
                                                        chosen.points[order, 1], chosen.points[order, 0]) / width, 0, 1))
+        self.stage_ms["select_ms"]=(time.perf_counter()-stage_at)*1000
+        stage_at=time.perf_counter()
         if draw:
             debug = work.copy()
             if chosen.exit_boundary is not None and len(chosen.exit_boundary)>1:
@@ -602,6 +619,7 @@ class PatrolVision(base.CourseVision):
             )
         except (ValueError, cv2.error, RuntimeError) as exc:
             print(f"VISION snapshot_failed={exc}", flush=True)
+        self.stage_ms["debug_ms"]=(time.perf_counter()-stage_at)*1000
         return chosen
 
 
@@ -741,6 +759,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
         self.patrol_controller.reset()
         if hasattr(self,"_approach_recovery"):
             self._approach_recovery.reset()
+        if hasattr(self,"_pre_loss_bend"):
+            self._pre_loss_bend.reset()
         self.vision.reset_path()
         router=getattr(self.vision,"router",None)
         if router is not None:
@@ -919,6 +939,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
         candidate_left = self.vision.ring_candidate_search.update(
             getattr(self.vision,"dash_observation",DashObservation()),path,router.phase if router is not None else "",done,tuning,
             allowed=bool(tuning.roundabout_enabled and router is not None and router.gate_detection_allowed(done,tuning)))
+        pre_brake_active=pre_reversal_active=False
         if override is not None:
             target_v,target_w,mode=override
             planned_target=target_v
@@ -983,6 +1004,18 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 search_direction=router.entry_search_side
             if search_direction is None and (router is None or router.phase == "SEEK"):
                 search_direction=getattr(self,"_search_side_direction",None)
+            if not hasattr(self,"_pre_loss_bend"):
+                self._pre_loss_bend=PreLossBendControl()
+            bend_guard=self._pre_loss_bend
+            bend_guard.observe(path,done,tuning,allowed=(router is None or router.phase=="SEEK")
+                and self.patrol_controller.loss_started_at is None and not approach_guard.active)
+            pre_brake_active=bend_guard.prebrake
+            pre_reversal_active=bend_guard.reversal
+            prior_v,prior_w=self._last_command
+            bend_dt=min(.1,max(0.,done-self.patrol_controller.last_time)) if self.patrol_controller.last_time is not None else 1/30
+            if bend_guard.prebrake:
+                control_tuning=replace(control_tuning,fixed_speed_m_s=min(
+                    control_tuning.fixed_speed_m_s,tuning.search_recovery_speed_m_s))
             preview_output_limit=None
             if crosswalk_preview_active:
                 control_tuning=replace(control_tuning,fixed_speed_m_s=min(
@@ -1007,6 +1040,12 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 self.patrol_controller.last_curve_at=-float("inf")
                 self.patrol_controller.search_turn_goal=angular
                 mode="approach_main_recovery"
+            if bend_guard.prebrake:
+                linear=min(linear,max(control_tuning.fixed_speed_m_s,
+                    prior_v-1.5*tuning.linear_accel_m_s2*bend_dt))
+            angular=bend_guard.unwind(prior_w,self.patrol_controller.raw_angular,angular,bend_dt,tuning)
+            if bend_guard.prebrake or bend_guard.reversal:
+                self.patrol_controller.last_command=(linear,angular)
             if preview_output_limit is not None:
                 # The baseline's small straight-line boost must not defeat
                 # this speed-only cap. Keep its original deceleration ramp.
@@ -1105,6 +1144,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
                      cw_preview=int(crosswalk_preview_active),
                      cw_preview_hits=preview.frames if preview is not None else 0,
                      approach_main_status=getattr(getattr(self.vision,"approach_main_tracker",None),"reason","unavailable"),
+                     pre_brake=int(pre_brake_active),pre_reversal=int(pre_reversal_active),
+                     **getattr(self.vision,"stage_ms",{}),
                      approach_recovery=approach_guard.reason,
                      entry_pixels=getattr(cue,"entry_match_status","unavailable"),
                      cw_stripes=getattr(self.vision,"crosswalk_diagnostics",{}).get("stripes",0),
@@ -1144,6 +1185,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 f"odom_v={getattr(self,'_patrol_odom_v',float('nan')) if done-getattr(self,'_last_odom_time',0.)<=.35 else float('nan'):.2f} "
                 f"capture={self._capture_fps:.1f} process={self._process_fps:.1f}fps "
                 f"age={age*1000:.1f}ms algo={(done-now)*1000:.1f}ms "
+                f"stages_ms={getattr(self.vision,'stage_ms',{})} "
+                f"pre_brake={int(pre_brake_active)} pre_reversal={int(pre_reversal_active)} "
                 f"black_ok={int(black_usable(black_path,tuning))} road_ok={int(road_path.valid)} "
                 f"black_conf={black_path.confidence:.2f} road_conf={road_path.confidence:.2f} "
                 f"black_e={black_path.error:+.3f} road_e={road_path.error:+.3f} "

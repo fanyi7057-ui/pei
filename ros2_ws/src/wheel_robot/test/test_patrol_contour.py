@@ -533,7 +533,7 @@ def test_file_reload_atomic_replace_reject_and_recover(tmp_path):
 def test_shipped_config_has_all_documented_values():
     path = SCRIPTS.parent / "config" / "patrol_test.yaml"
     tuning, message = PatrolFileWatcher(path).poll()
-    assert tuning == replace(PatrolTuning(), bounded_recovery_enabled=1, roundabout_arm_seconds=0., roundabout_arm_distance_m=0., crop_left_ratio=.12, crop_right_ratio=.12, crop_top_ratio=.22, contour_order_enabled=1, ring_entry_probe_seconds=.50, search_turn_rad_s=1.1, roundabout_search_turn_rad_s=1.1, ring_entry_advance_m=.25, ring_approach_handoff_enabled=1, ring_entry_approach_max_m=.9, contour_takeover_enabled=1, ring_entry_main_curve_enabled=0, max_turn_rad_s=1.5, crosswalk_independent_stop_enabled=1, crosswalk_confirm_frames=3, crosswalk_min_stripes=5, crosswalk_roi_top_ratio=.28, crosswalk_roi_bottom_ratio=.90, crosswalk_preview_enabled=1, crosswalk_approach_distance_m=0.), message
+    assert tuning == replace(PatrolTuning(), pre_loss_bend_enabled=1, bounded_recovery_enabled=1, roundabout_arm_seconds=0., roundabout_arm_distance_m=0., crop_left_ratio=.12, crop_right_ratio=.12, crop_top_ratio=.22, contour_order_enabled=1, ring_entry_probe_seconds=.50, search_turn_rad_s=1.1, roundabout_search_turn_rad_s=1.1, ring_entry_advance_m=.25, ring_approach_handoff_enabled=1, ring_entry_approach_max_m=.9, contour_takeover_enabled=1, ring_entry_main_curve_enabled=0, max_turn_rad_s=1.5, crosswalk_independent_stop_enabled=1, crosswalk_confirm_frames=3, crosswalk_min_stripes=5, crosswalk_roi_top_ratio=.28, crosswalk_roi_bottom_ratio=.90, crosswalk_preview_enabled=1, crosswalk_approach_distance_m=0.), message
 
 
 @pytest.fixture
@@ -2821,7 +2821,7 @@ def test_v10_new_tuning_snapshot_validation(changes):
 def test_v10_complete_live_yaml_has_all_fields_and_preserves_non_ring_values():
     current,message=PatrolFileWatcher(SCRIPTS.parent/"config/patrol_test.yaml").poll()
     assert current is not None,message
-    assert current==replace(PatrolTuning(), bounded_recovery_enabled=1, roundabout_arm_seconds=0., roundabout_arm_distance_m=0., crop_left_ratio=.12, crop_right_ratio=.12, crop_top_ratio=.22, contour_order_enabled=1, ring_entry_probe_seconds=.50, search_turn_rad_s=1.1, roundabout_search_turn_rad_s=1.1, ring_entry_advance_m=.25, ring_approach_handoff_enabled=1, ring_entry_approach_max_m=.9, contour_takeover_enabled=1, ring_entry_main_curve_enabled=0, max_turn_rad_s=1.5, crosswalk_independent_stop_enabled=1, crosswalk_confirm_frames=3, crosswalk_min_stripes=5, crosswalk_roi_top_ratio=.28, crosswalk_roi_bottom_ratio=.90, crosswalk_preview_enabled=1, crosswalk_approach_distance_m=0.)
+    assert current==replace(PatrolTuning(), pre_loss_bend_enabled=1, bounded_recovery_enabled=1, roundabout_arm_seconds=0., roundabout_arm_distance_m=0., crop_left_ratio=.12, crop_right_ratio=.12, crop_top_ratio=.22, contour_order_enabled=1, ring_entry_probe_seconds=.50, search_turn_rad_s=1.1, roundabout_search_turn_rad_s=1.1, ring_entry_advance_m=.25, ring_approach_handoff_enabled=1, ring_entry_approach_max_m=.9, contour_takeover_enabled=1, ring_entry_main_curve_enabled=0, max_turn_rad_s=1.5, crosswalk_independent_stop_enabled=1, crosswalk_confirm_frames=3, crosswalk_min_stripes=5, crosswalk_roi_top_ratio=.28, crosswalk_roi_bottom_ratio=.90, crosswalk_preview_enabled=1, crosswalk_approach_distance_m=0.)
     assert current.fixed_speed_m_s==.65
     assert (current.crosswalk_stop_seconds,current.crosswalk_clear_seconds)==(3.,3.)
 
