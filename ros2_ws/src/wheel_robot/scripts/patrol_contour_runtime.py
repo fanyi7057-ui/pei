@@ -83,6 +83,7 @@ class PatrolTuning:
     ring_dash_recovery_turn_rad_s: float = 0.40
     ring_dash_recovery_turn_seconds: float = 0.80
     ring_entry_evidence_seconds: float = 0.35
+    ring_entry_latch_max_distance_m: float = 0.20
     ring_entry_probe_seconds: float = 0.30
     ring_entry_probe_extend_enabled: int = 1
     ring_entry_probe_max_seconds: float = 0.90
@@ -413,6 +414,8 @@ class PatrolTuning:
             raise ValueError("ring dash recovery turn exceeds angular limit")
         if not 0 < self.ring_dash_recovery_turn_seconds <= 2.:
             raise ValueError("ring dash blind recovery duration must be in (0, 2]")
+        if not 0 < self.ring_entry_latch_max_distance_m <= self.ring_entry_approach_max_m:
+            raise ValueError("entry latch travel must be positive and within approach budget")
         if not 0 < self.ring_entry_evidence_seconds <= .5:
             raise ValueError("entry evidence lifetime must be in (0, 0.5]")
         if not 0 < self.ring_entry_probe_max_turn_deg <= 180:
@@ -1718,6 +1721,8 @@ class RoundaboutRouter:
         self.last_good_path_at=None
 
         self.entry_started_in_grace = False
+        self.entry_left_seen_at = None
+        self.entry_left_seen_distance = None
         self.entry_main_curve_frames = 0
         # Rolling ~1s commanded-yaw magnitude, entry pose classifier evidence.
         self.turn_window_start = None
@@ -1909,6 +1914,7 @@ class RoundaboutRouter:
         if name in ("SEEK", "APPROACH"):
             self.entry_started_in_grace = False
             self.entry_left_seen_at = None
+            self.entry_left_seen_distance = None
             self.entry_main_curve_frames = 0
         if name=="SEEK":
             self.first_marker_at=None
@@ -1925,6 +1931,7 @@ class RoundaboutRouter:
 
     def pause(self,now):
         self.entry_left_seen_at = None
+        self.entry_left_seen_distance = None
         self.vv_streak=0
         self.vv_entry_streak=0
         self.vv_last_at=None
@@ -2080,6 +2087,15 @@ class RoundaboutRouter:
     def crosswalk_armed(self,now,tuning):
         return self.crosswalk_block_reason(now,tuning)=="armed"
 
+    def entry_latch_valid(self,now,tuning):
+        """Only measured left-entry proof; time and subsequent travel both bound it."""
+        at=getattr(self,"entry_left_seen_at",None)
+        distance=getattr(self,"entry_left_seen_distance",None)
+        return bool(tuning.ring_approach_handoff_enabled and self.phase=="APPROACH"
+                    and at is not None and distance is not None
+                    and 0<=now-at<=tuning.ring_entry_evidence_seconds
+                    and 0<=self.distance-distance<=tuning.ring_entry_latch_max_distance_m)
+
     def _observe_vv_entry(self,cue,now,tuning,elapsed,travel,command,entry_ready=False):
         """Latch one dash frame, follow current route for distance, then LEFT probe."""
         if self.vv_last_at is not None and now<=self.vv_last_at:
@@ -2107,13 +2123,17 @@ class RoundaboutRouter:
                 self.first_marker_at=now
                 self.first_marker_distance=self.distance
                 self._phase("APPROACH",now)
-                self.entry_left_seen_at = now if branch_confirmed else None
+                proven=branch_confirmed and (entry_ready or not tuning.ring_approach_handoff_enabled)
+                self.entry_left_seen_at = now if proven else None
+                self.entry_left_seen_distance = self.distance if proven else None
                 self.entry_detection_reason=("vv_rearm_on_confirmed_left_branch" if rearm_early
                                              else "vv_latched_advance_current_route")
             return
         if self.phase=="APPROACH":
-            if (hit or (tuning.ring_approach_handoff_enabled and entry_ready)) and entry_branch is not None and entry_branch.valid:
+            proven=(entry_ready if tuning.ring_approach_handoff_enabled else hit)
+            if proven and entry_branch is not None and entry_branch.valid:
                 self.entry_left_seen_at = now
+                self.entry_left_seen_distance = self.distance
             # Some entry poses show only a left-curving MAIN dash chain (no fork
             # branch at all). Accept it as probe evidence after a few continuous
             # frames, otherwise the roundabout is never recognised.
@@ -2136,10 +2156,11 @@ class RoundaboutRouter:
                            and 0 <= now-self.entry_left_seen_at <= tuning.ring_entry_evidence_seconds)
                           or self.entry_main_curve_frames >= tuning.ring_entry_main_curve_frames)
             if tuning.ring_approach_handoff_enabled:
-                left_ready=left_ready and entry_ready
+                left_ready=self.entry_latch_valid(now,tuning)
             if moving and distance_ready and left_ready and advance <= tuning.ring_entry_approach_max_m:
                 deadline = self.ring_deadline(tuning)
                 self.entry_started_in_grace = deadline is not None and deadline <= now < deadline+1.20
+                latched_handoff=bool(tuning.ring_approach_handoff_enabled and not entry_ready)
                 self._phase("ENTRY",now)
                 # Only a currently observed LEFT branch plus strong LEFT
                 # steering can skip the probe. Earlier bends and alternating
@@ -2157,8 +2178,8 @@ class RoundaboutRouter:
                     self.entry_dash_proven = True
                     self.entry_detection_reason = "vv_follow_existing_curve"
                 else:
-                    self.entry_detection_reason=("vv_main_curve_left_probe"
-                                                 if self.entry_left_seen_at is None
+                    self.entry_detection_reason=("vv_latched_left_handoff" if latched_handoff
+                                                 else "vv_main_curve_left_probe" if self.entry_left_seen_at is None
                                                  else "vv_distance_complete_left_probe")
             elif advance >= tuning.ring_entry_approach_max_m:
                 self._release_ring(now,tuning,"entry_approach_distance_limit")

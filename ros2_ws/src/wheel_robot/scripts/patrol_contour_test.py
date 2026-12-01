@@ -876,9 +876,14 @@ class PatrolTestNode(base.WheelLegRaceNode):
             self._approach_recovery=ApproachMainRecovery()
         approach_guard=self._approach_recovery
         if router is not None and approach_guard.observe(path,router.phase,done,tuning):
-            router._release_ring(done,tuning,"approach_main_lost")
-            if hasattr(self.vision,"reset_path"):
-                self.vision.reset_path(preserve_approach=True)
+            if router.entry_latch_valid(done,tuning):
+                # A confirmed entry owns this short bounded handoff window;
+                # a missing straight main must not erase it before travel completes.
+                approach_guard.reason="entry_latched_wait_distance"
+            else:
+                router._release_ring(done,tuning,"approach_main_lost")
+                if hasattr(self.vision,"reset_path"):
+                    self.vision.reset_path(preserve_approach=True)
         if router is not None and router.phase != route_before:
             self.get_logger().warn(f"ROUTE 阶段 {route_before}->{router.phase}；任务={router.task_name}，台阶位置={router.course.steps}，环岛凭据={router.course.rings}，横道凭据={router.course.zebras}；左路线锁定={int(router.left_lock)}，视觉完成环岛={router.completed}，时间释放={router.timed_releases}，来源={router.ring_release_source}")
         if router is not None and router.navigation_reset_serial!=getattr(self,"_navigation_reset_seen",0):
@@ -1148,6 +1153,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
                      **getattr(self.vision,"stage_ms",{}),
                      approach_recovery=approach_guard.reason,
                      entry_pixels=getattr(cue,"entry_match_status","unavailable"),
+                     entry_latched=int(router.entry_latch_valid(done,tuning)) if router is not None else 0,
                      cw_stripes=getattr(self.vision,"crosswalk_diagnostics",{}).get("stripes",0),
                      cw_good_rows=getattr(self.vision,"crosswalk_diagnostics",{}).get("good_rows",0),
                      cw_hits=router.parking_frames if router is not None else 0,
@@ -1235,6 +1241,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 f"cw_count={router.crosswalk_count if router is not None else 0} cw_score={getattr(self.vision,'crosswalk_score',0.):.2f} "
                 f"approach_main={getattr(getattr(self.vision,'approach_main_tracker',None),'reason','unavailable')} "
                 f"approach_recovery={approach_guard.reason} entry_pixels={getattr(cue,'entry_match_status','unavailable')} "
+                f"entry_latched={int(router.entry_latch_valid(done,tuning)) if router is not None else 0} "
                 f"cw_preview={int(crosswalk_preview_active)} cw_preview_hits={preview.frames if preview is not None else 0} "
                 f"cw_stripes={getattr(self.vision,'crosswalk_diagnostics',{}).get('stripes',0)} "
                 f"cw_hits={router.parking_frames if router is not None and tuning.crosswalk_independent_stop_enabled else router.crosswalk_frames if router is not None else 0} "

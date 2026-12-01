@@ -156,11 +156,10 @@ patrol_test:
   # Ordinary lost-path/reacquisition speed cap; normal cruise is unchanged.
   # Local V23 corner unwind; measured entry cue permits at most 0.6s left search.
   # One qualified dash frame -> current-route advance -> bounded left probe.
-  # 2026-11-16实验：0.12->0.25。20:05采集显示左探0.5s时入环纵向虚线已被甩到画面右缘，
-  # 车随后回正、错过横向支线。先只延后探左起点（保持左探1.2rad/s），验证“偏转过早”。
-  # 若25cm后变成压过支线，再把本值调回0.18~0.20；接近上限0.60。
-  ring_entry_advance_m: 0.25
-  # 接近阶段丢主链不直接启动左搜索；新像素支持后才交给入环控制。
+  # 2026-12-01：恢复0.12米，避免真实左支的可见窗口结束后才达到交接距离。
+  # 距离自首次合格虚线锁存起算；仍须近期真实发散左支证据，不是到距离就盲转。
+  ring_entry_advance_m: 0.12
+  # 接近阶段丢主链不直接启动左搜索；真实左支证据受时间/行程双重边界约束。
   ring_approach_handoff_enabled: 1
   ring_approach_main_hold_seconds: 0.30
   ring_approach_recovery_speed_m_s: 0.15
@@ -186,6 +185,8 @@ patrol_test:
   ring_dash_recovery_turn_seconds: 0.80
   # 状态机左支证据、接近阶段参考和入环匹配参考共用的有效期。
   ring_entry_evidence_seconds: 0.35
+  # 从最后一次真实左支证据起最多再走0.20米，且仍受上面0.35秒有效期约束。
+  ring_entry_latch_max_distance_m: 0.20
   ring_entry_probe_seconds: 0.50
   # 0/1，默认1：ENTRY后仅当当前帧仍确认发散左支或已看到环内路线时，才把探左延长到 ring_entry_probe_max_seconds。
   # 证据消失立即按原0.25s扩展/超时退出，不是无条件盲转；0回到固定0.50s+0.25s上限。
