@@ -183,7 +183,7 @@ def detect_vv_dashes_compatible(events,white,tuning,reference_x_ratio=None,legac
     return result
 
 
-def match_entry_dashes(observation, guide, width, height, tuning):
+def match_entry_dashes(observation, guide, width, height, tuning, *, entry_preview=False):
     """Match fresh pixels to the entry branch through bounded camera motion."""
     observation.entry_match_status = "no_recent_guide"
     if guide is None or guide.points is None:
@@ -192,7 +192,7 @@ def match_entry_dashes(observation, guide, width, height, tuning):
         observation.entry_match_status = "exit_fork_excluded"
         return None
     reference = guide.points[np.argsort(guide.points[:, 1])]
-    if len(reference) < 2:
+    if len(reference) < 2 or not np.isfinite(reference).all():
         return None
     main = observation.main
     main_points = main.points if observation.valid and main.valid else None
@@ -203,11 +203,14 @@ def match_entry_dashes(observation, guide, width, height, tuning):
                 continue
         blocks.append((x,y))
     matches = {}
-    for shift_y in (0., .025, .05, .075):
+    transforms = [(scale, shift) for scale in ((.85, 1., 1.15, 1.30) if entry_preview else (1.,))
+                  for shift in ((-.025, 0., .025, .05, .075) if entry_preview else (0., .025, .05, .075))]
+    for scale_y, shift_y in transforms:
         candidates = []
         for x,y in blocks:
-            reference_y = y-shift_y*height
-            if reference[0,1] <= reference_y <= reference[-1,1]:
+            reference_y = reference[0,1]+(y-reference[0,1]-shift_y*height)/scale_y
+            padding = .035*height if entry_preview else 0.
+            if reference[0,1]-padding <= reference_y <= reference[-1,1]+padding:
                 dx=x-np.interp(reference_y, reference[:,1], reference[:,0])
                 if abs(dx) <= .14*width:
                     candidates.append((x,y,dx))
@@ -218,7 +221,7 @@ def match_entry_dashes(observation, guide, width, height, tuning):
                 continue
             candidate=_path(np.asarray(group),width,height,tuning,"vv_entry_tracked_dashes")
             if (candidate.route_observed or (np.ptp(candidate.points[:,1]) >= .10*height
-                                            and np.max(candidate.points[:,1]) >= .55*height)):
+                                            and (entry_preview or np.max(candidate.points[:,1]) >= .55*height))):
                 matches[group]=candidate
     # The same chain can produce short subsets under different row shifts.
     maximal=[key for key in matches if not any(set(key)<set(other) for other in matches)]
@@ -338,3 +341,23 @@ class ApproachMainTracker:
                 return current
         self.reason="no_current_main_pixels"
         return None
+
+
+def entry_preview_turn(path, width, height, tuning):
+    """Aim at currently measured branch pixels, without extrapolating a near route.
+
+    None means no fresh guide. Zero means keep advancing rather than force a
+    left yaw when the owned branch has already moved to the image centre/right.
+    The caller supplies only this frame's direct or uniquely matched branch.
+    """
+    if path is None or not path.valid or path.points is None:
+        return None
+    points=np.asarray(path.points,dtype=float).reshape(-1,2)
+    if len(points)<2 or not np.isfinite(points).all() or np.ptp(points[:,1])<.10*height:
+        return None
+    points=points[np.argsort(points[:,1])]
+    target_y=min(.60*height,points[-1,1])
+    x=float(np.interp(target_y,points[:,1],points[:,0]))
+    error=2*(x/width-tuning.target_x_ratio)
+    return float(np.clip(-tuning.ring_entry_preview_gain*error,0.,
+                         min(tuning.roundabout_entry_turn_rad_s,tuning.max_turn_rad_s)))

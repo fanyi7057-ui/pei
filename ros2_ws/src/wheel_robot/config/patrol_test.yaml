@@ -187,6 +187,8 @@ patrol_test:
   ring_entry_evidence_seconds: 0.35
   # 从最后一次真实左支证据起最多再走0.20米，且仍受上面0.35秒有效期约束。
   ring_entry_latch_max_distance_m: 0.20
+  # ENTRY远处真实左支预瞄增益；转向仍受原1.20rad/s上限，左支居中/偏右时向前接近。
+  ring_entry_preview_gain: 2.0
   ring_entry_probe_seconds: 0.50
   # 0/1，默认1：ENTRY后仅当当前帧仍确认发散左支或已看到环内路线时，才把探左延长到 ring_entry_probe_max_seconds。
   # 证据消失立即按原0.25s扩展/超时退出，不是无条件盲转；0回到固定0.50s+0.25s上限。

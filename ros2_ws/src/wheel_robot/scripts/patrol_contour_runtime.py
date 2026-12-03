@@ -84,6 +84,7 @@ class PatrolTuning:
     ring_dash_recovery_turn_seconds: float = 0.80
     ring_entry_evidence_seconds: float = 0.35
     ring_entry_latch_max_distance_m: float = 0.20
+    ring_entry_preview_gain: float = 2.0
     ring_entry_probe_seconds: float = 0.30
     ring_entry_probe_extend_enabled: int = 1
     ring_entry_probe_max_seconds: float = 0.90
@@ -416,6 +417,8 @@ class PatrolTuning:
             raise ValueError("ring dash blind recovery duration must be in (0, 2]")
         if not 0 < self.ring_entry_latch_max_distance_m <= self.ring_entry_approach_max_m:
             raise ValueError("entry latch travel must be positive and within approach budget")
+        if not 0 < self.ring_entry_preview_gain <= 5.:
+            raise ValueError("entry preview gain must be in (0, 5]")
         if not 0 < self.ring_entry_evidence_seconds <= .5:
             raise ValueError("entry evidence lifetime must be in (0, 0.5]")
         if not 0 < self.ring_entry_probe_max_turn_deg <= 180:

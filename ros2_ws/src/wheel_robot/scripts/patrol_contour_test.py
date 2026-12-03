@@ -18,7 +18,7 @@ from patrol_contour_runtime import (
     SearchSideMemory, CrosswalkPreview, ApproachMainRecovery, PreLossBendControl,
 )
 
-from patrol_dash_entry import DashObservation, detect_vv_dashes, detect_vv_dashes_compatible, match_entry_dashes, ApproachMainTracker, current_entry_branch
+from patrol_dash_entry import DashObservation, detect_vv_dashes, detect_vv_dashes_compatible, match_entry_dashes, ApproachMainTracker, current_entry_branch, entry_preview_turn
 from patrol_contour_line import (CornerObservation, CornerRingState, debug_draw,
                                  observe_blue_road, observe_corners)
 
@@ -45,6 +45,7 @@ class PatrolVision(base.CourseVision):
         self.router = RoundaboutRouter()
         self.dash_observation = DashObservation()
         self.entry_ready = False
+        self.entry_preview = None
         self.entry_sparse_sample = None
         self.entry_sparse_frames = 0
         self.entry_dash_anchor = None
@@ -91,6 +92,7 @@ class PatrolVision(base.CourseVision):
         self.ring_candidate_search = RingCandidateSearch()
         self.dash_observation = DashObservation()
         self.entry_ready = False
+        self.entry_preview = None
         self.entry_sparse_sample = None
         self.entry_sparse_frames = 0
         self.entry_dash_anchor = None
@@ -346,16 +348,21 @@ class PatrolVision(base.CourseVision):
         self.stage_ms["road_ms"]=(time.perf_counter()-stage_at)*1000
         stage_at=time.perf_counter()
         entry_guide = None
+        self.entry_preview = None
         if self.router.phase == "ENTRY":
             branch = self.dash_observation.branch
-            if not (branch.valid and branch.route_observed):
+            # A fresh sparse fork is useful preview even before it reaches the near field.
+            if self.dash_observation.exit_branch.valid:
+                branch = None
+            elif entry_preview_turn(branch,width,height,tuning) is None:
                 branch = None
                 anchor = self.entry_dash_anchor
                 if anchor is not None and 0 <= now-anchor[0] <= tuning.ring_entry_evidence_seconds:
-                    branch = match_entry_dashes(self.dash_observation,anchor[1],width,height,tuning)
+                    branch = match_entry_dashes(self.dash_observation,anchor[1],width,height,tuning,entry_preview=True)
                 elif self.ring_memory.at is not None and 0 <= now-self.ring_memory.at <= tuning.ring_entry_evidence_seconds:
-                    branch = match_entry_dashes(self.dash_observation,self.ring_memory.path,width,height,tuning)
+                    branch = match_entry_dashes(self.dash_observation,self.ring_memory.path,width,height,tuning,entry_preview=True)
             if branch is not None and branch.valid:
+                self.entry_preview = branch
                 self.entry_dash_anchor = (now, branch)
                 if branch.route_observed:
                     self.ring_memory.remember(branch,now)
@@ -910,6 +917,12 @@ class PatrolTestNode(base.WheelLegRaceNode):
             done, tuning, getattr(self.vision, "motion_pose", None), path=path,
             entry_branch_visible=bool(cue is not None and (cue.branch.valid or getattr(self.vision,"entry_sparse_frames",0)>=2)),
         ) if router is not None else None
+        if override is not None and override[2] == "roundabout_left_acquire":
+            preview=getattr(self.vision,"entry_preview",None)
+            preview_turn=(entry_preview_turn(preview,base.PROCESS_WIDTH,base.PROCESS_HEIGHT,tuning)
+                          if preview is not None else None)
+            if preview_turn is not None:
+                override=(override[0],preview_turn,override[2])
         if (override is not None and override[2] == "roundabout_entry_release"
                 and router is not None and not router.fault):
             # The ring attempt ended. Reuse the current path/controller
