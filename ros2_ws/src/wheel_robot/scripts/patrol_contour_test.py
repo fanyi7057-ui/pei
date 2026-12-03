@@ -908,21 +908,21 @@ class PatrolTestNode(base.WheelLegRaceNode):
             self.get_logger().error(f"PATROL_ROUTE_FAULT {router.fault}：不靠超时假装出环，回站立等待人工")
             self._wait_for_operator(router.fault)
             return
-        preview=getattr(self.vision,"crosswalk_preview",None)
-        crosswalk_preview_active=bool(router is not None and preview is not None
+        crosswalk_preview=getattr(self.vision,"crosswalk_preview",None)
+        crosswalk_preview_active=bool(router is not None and crosswalk_preview is not None
             and router.crosswalk_parking_block_reason(done,tuning)=="armed"
-            and preview.active(done,tuning))
+            and crosswalk_preview.active(done,tuning))
         cue = getattr(self.vision, "dash_observation", None)
         override = router.motion_override(
             done, tuning, getattr(self.vision, "motion_pose", None), path=path,
             entry_branch_visible=bool(cue is not None and (cue.branch.valid or getattr(self.vision,"entry_sparse_frames",0)>=2)),
         ) if router is not None else None
         if override is not None and override[2] == "roundabout_left_acquire":
-            preview=getattr(self.vision,"entry_preview",None)
-            preview_turn=(entry_preview_turn(preview,base.PROCESS_WIDTH,base.PROCESS_HEIGHT,tuning)
-                          if preview is not None else None)
-            if preview_turn is not None:
-                override=(override[0],preview_turn,override[2])
+            entry_preview_path=getattr(self.vision,"entry_preview",None)
+            entry_turn_target=(entry_preview_turn(entry_preview_path,base.PROCESS_WIDTH,base.PROCESS_HEIGHT,tuning)
+                               if entry_preview_path is not None else None)
+            if entry_turn_target is not None:
+                override=(override[0],entry_turn_target,override[2])
         if (override is not None and override[2] == "roundabout_entry_release"
                 and router is not None and not router.fault):
             # The ring attempt ended. Reuse the current path/controller
@@ -1160,7 +1160,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
                      bend_slow=int(self.patrol_controller.bend_slow),
                      straight_limited=int(self.patrol_controller.straight_limited),
                      cw_preview=int(crosswalk_preview_active),
-                     cw_preview_hits=preview.frames if preview is not None else 0,
+                     cw_preview_hits=crosswalk_preview.frames if crosswalk_preview is not None else 0,
                      approach_main_status=getattr(getattr(self.vision,"approach_main_tracker",None),"reason","unavailable"),
                      pre_brake=int(pre_brake_active),pre_reversal=int(pre_reversal_active),
                      **getattr(self.vision,"stage_ms",{}),
@@ -1255,7 +1255,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 f"approach_main={getattr(getattr(self.vision,'approach_main_tracker',None),'reason','unavailable')} "
                 f"approach_recovery={approach_guard.reason} entry_pixels={getattr(cue,'entry_match_status','unavailable')} "
                 f"entry_latched={int(router.entry_latch_valid(done,tuning)) if router is not None else 0} "
-                f"cw_preview={int(crosswalk_preview_active)} cw_preview_hits={preview.frames if preview is not None else 0} "
+                f"cw_preview={int(crosswalk_preview_active)} cw_preview_hits={crosswalk_preview.frames if crosswalk_preview is not None else 0} "
                 f"cw_stripes={getattr(self.vision,'crosswalk_diagnostics',{}).get('stripes',0)} "
                 f"cw_hits={router.parking_frames if router is not None and tuning.crosswalk_independent_stop_enabled else router.crosswalk_frames if router is not None else 0} "
                 f"cw_stop_count={router.parking_stop_count if router is not None else 0} "
