@@ -68,8 +68,9 @@ def test_real_node_missing_main_never_becomes_early_left_probe(node_module,monke
     path[0]=PathEstimate(False,reason="line_too_few_bands")
     for at in (10.05,10.1,10.2,10.3,10.4,10.5,10.8,11.):cycle(at)
     assert all(w<=0. for v,w in commands[1:])
-    assert all(v<=.15 for v,w in commands[1:])
-    assert commands[-1][1]==0.
+    assert all(v<=node.patrol_tuning.search_recovery_speed_m_s for v,w in commands[1:])
+    assert commands[-1][1]<0.  # original bounded search follows the last measured main direction
+    assert node._approach_recovery.reason=="handoff_expired" and not node._approach_recovery.active
     assert r.phase=="SEEK" and r.ring_release_source=="approach_main_lost"
     assert r.entry_search_until==0. and not r.entry_search_active(11.,node.patrol_tuning)
     assert r.completed==0 and not any(r.course.rings)

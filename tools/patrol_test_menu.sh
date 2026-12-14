@@ -53,14 +53,28 @@ if [[ "$patrol_nodes" == *"/wheelleg_vision_race"* || "$patrol_nodes" == *"/wl_b
   printf '已有比赛或底盘节点在运行，请先在原终端Ctrl+C退出；禁止两个程序抢/cmd_vel。\n'
   exit 1
 fi
-printf '\n===== V16巡线＋环岛＋横道/终点（普通巡线V11，不执行台阶）=====\n'
+if [[ "${1:-}" == --steps ]]; then
+  if [[ "$patrol_nodes" == *"/step_detector"* || "$patrol_nodes" == *"/astra_camera"* ]]; then
+    printf '已有深度相机或台阶检测节点，请先退出，避免重复发布。\n'
+    exit 1
+  fi
+  PATROL_LAUNCH="$PATROL_WS/src/wheel_robot/launch/patrol_steps.launch.py"
+  printf '完整比赛：每圈深度确认且对正后自动助跑和跳跃，无需再次确认。落地找线后恢复当前巡线。请完成调零、使能、清场，保持遥控急停可用。跳台中断后须回到起点按3重置。\n'
+else
+  printf '\n===== V16巡线＋环岛＋横道/终点（普通巡线V11，不执行台阶）=====\n'
+fi
 case "${1:-}" in
+  --steps) patrol_option=3 ;;
   --dry) patrol_option=1 ;;
   --real) patrol_option=2 ;;
   *) printf '1. 视觉干跑，不启动底盘\n2. 实车测试（按实时开关）\n0. 退出\n'
      read -r -p '请选择：' patrol_option ;;
 esac
 case "$patrol_option" in
+  3)
+    read -r -p '确认台阶、深度相机和急停均就绪，1启用自动跳台，其他取消：' patrol_confirm
+    [[ "$patrol_confirm" == 1 ]] || exit 0
+    patrol_motion=true; patrol_base=true ;;
   1) patrol_motion=false; patrol_base=false ;;
   2)
     printf '当前入口：合格虚线单帧锁存，沿当前主链接近，真实发散左支短时锁存，前进0.12米后交接左探，不要求交接帧再次完整识别；已确认入口受0.35秒/0.20米边界保护，未确认入口丢主链仍取消候选；前进距离和左探上限以patrol_test.yaml为准；不再先5后4。按patrol_test.yaml运行：可信远弯提前减速、连续可信反向弯衔接；普通0.65m/s，确认环内1.3倍；台阶1/2仅占位跳过；失败/30或45秒控制预算到期只重找当前环岛。前方横道5条纹连续2帧先减速至0.20m/s，近景至少5条黑条连续3帧后立即停车3秒，恢复巡线且5秒内防重复；普通巡线可独立停车，入环/绕环/出环阶段屏蔽；停车不补记环岛完成；两圈环岛与横道凭据齐全后，第二次合法横道也先停3秒，再走1m结束。丢线软边界先低速恢复，最终故障保护仍在；不跳台阶、不录像。先将环内倍率设1.0对照检查，再决定是否1.3；完成调零/使能、清场并保持遥控急停可用。\n'

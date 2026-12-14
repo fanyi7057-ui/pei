@@ -2420,35 +2420,45 @@ class WheelLegRaceNode(Node):
         return frame
 
     def _capture_loop(self) -> None:
-        while not self._stop_capture.is_set():
-            with self._capture_lock:
-                capture = self._capture
-            if capture is None or not capture.isOpened():
-                capture = self._open_camera()
+        try:
+            while not self._stop_capture.is_set():
                 with self._capture_lock:
-                    self._capture = capture
-                if capture is None:
+                    capture = self._capture
+                if capture is None or not capture.isOpened():
+                    capture = self._open_camera()
+                    with self._capture_lock:
+                        self._capture = capture
+                    if capture is None:
+                        with self._frame_lock:
+                            self._camera_healthy = False
+                            self._latest_frame = None
+                        self._stop_capture.wait(CAMERA_RETRY_SECONDS)
+                        continue
+                ok, frame = capture.read()
+                if not ok or frame is None:
                     with self._frame_lock:
                         self._camera_healthy = False
                         self._latest_frame = None
+                    capture.release()
+                    with self._capture_lock:
+                        self._capture = None
                     self._stop_capture.wait(CAMERA_RETRY_SECONDS)
                     continue
-            ok, frame = capture.read()
-            if not ok or frame is None:
+                frame = self._transform_frame(frame)
                 with self._frame_lock:
-                    self._camera_healthy = False
-                    self._latest_frame = None
+                    self._latest_frame = frame
+                    self._latest_frame_time = time.monotonic()
+                    self._frame_sequence += 1
+                    self._camera_healthy = True
+        finally:
+            # The capture worker owns release; never race release() with read().
+            with self._capture_lock:
+                capture=self._capture
+                self._capture=None
+            if capture is not None:
                 capture.release()
-                with self._capture_lock:
-                    self._capture = None
-                self._stop_capture.wait(CAMERA_RETRY_SECONDS)
-                continue
-            frame = self._transform_frame(frame)
             with self._frame_lock:
-                self._latest_frame = frame
-                self._latest_frame_time = time.monotonic()
-                self._frame_sequence += 1
-                self._camera_healthy = True
+                self._camera_healthy=False
 
     # ------------------------------- odom ----------------------------------
     def _on_odom(self, msg: Odometry) -> None:
@@ -7338,12 +7348,15 @@ class WheelLegRaceNode(Node):
     def close(self) -> None:
         self._closing = True
         self._stop_capture.set()
-        with self._capture_lock:
-            capture = self._capture
-        if capture is not None:
-            capture.release()
+        if rclpy.ok():
+            self._publish_zero()
+            self._publish_jump_false_only()
         if hasattr(self, "_capture_thread"):
-            self._capture_thread.join(timeout=1.0)
+            self._capture_thread.join(timeout=2.0)
+            if self._capture_thread.is_alive():
+                self.get_logger().warn("CAMERA_CLOSE_PENDING: read thread still active; capture release remains worker-owned")
+            else:
+                self.get_logger().info("CAMERA_CLOSE_DONE: capture worker exited")
         if rclpy.ok():
             for _ in range(10):
                 self._publish_command(0.0, 0.0)

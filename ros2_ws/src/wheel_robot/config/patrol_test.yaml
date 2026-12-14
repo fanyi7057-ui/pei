@@ -187,13 +187,17 @@ patrol_test:
   ring_entry_evidence_seconds: 0.35
   # 从最后一次真实左支证据起最多再走0.20米，且仍受上面0.35秒有效期约束。
   ring_entry_latch_max_distance_m: 0.20
-  # ENTRY远处真实左支预瞄增益；转向仍受原1.20rad/s上限，左支居中/偏右时向前接近。
+  # ENTRY 位置增益和左支走向共同决定左转，仍受原入环角速度上限约束。
   ring_entry_preview_gain: 2.0
+  # ENTRY专用走向项（rad/s每弧度图像方向角），避免单点居中后取消左转。
+  ring_entry_preview_heading_gain: 0.80
+  # 预瞄目标高度比例：0=顶部，1=底部；仅在实际可见点范围内插值。
+  ring_entry_preview_y_ratio: 0.40
   ring_entry_probe_seconds: 0.50
   # 0/1，默认1：ENTRY后仅当当前帧仍确认发散左支或已看到环内路线时，才把探左延长到 ring_entry_probe_max_seconds。
   # 证据消失立即按原0.25s扩展/超时退出，不是无条件盲转；0回到固定0.50s+0.25s上限。
   ring_entry_probe_extend_enabled: 1
-  # 证据持续时的探左最长时间，s，默认0.90；必须>=ring_entry_probe_seconds且<=2。1.20rad/s下约62度。
+  # 一般线索延长上限。当前帧有实测左支预瞄或有效近端路线时可用下方 acquire_max_seconds，远支仍受限角。
   ring_entry_probe_max_seconds: 0.90
   # 证据持续时允许的最大累计转角，度，默认60；达到后以 entry_probe_turn_limit 退出，避免无限左转。
   ring_entry_probe_max_turn_deg: 60.0

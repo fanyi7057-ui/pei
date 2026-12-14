@@ -28,6 +28,7 @@ def generate_launch_description():
         additional_env={
             "DISPLAY": ":0", "XAUTHORITY": "/home/orangepi/.Xauthority",
             "QT_X11_NO_MITSHM": "1", "PYTHONUNBUFFERED": "1",
+            "PATROL_STEPS": LaunchConfiguration("steps"),
             "PATROL_TUNING_FILE": str(package / "config" / "patrol_test.yaml"),
         },
     )
@@ -38,6 +39,7 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration("start_base")),
     )
     return LaunchDescription([
+        DeclareLaunchArgument("steps", default_value="false", choices=["false", "true"]),
         DeclareLaunchArgument("enable_motion", default_value="false", choices=["false", "true"]),
         DeclareLaunchArgument("start_base", default_value="false", choices=["false", "true"]),
         DeclareLaunchArgument("serial_port", default_value="/dev/ttyUSB0"),

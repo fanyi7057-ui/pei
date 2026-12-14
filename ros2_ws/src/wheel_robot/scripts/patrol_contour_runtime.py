@@ -85,6 +85,8 @@ class PatrolTuning:
     ring_entry_evidence_seconds: float = 0.35
     ring_entry_latch_max_distance_m: float = 0.20
     ring_entry_preview_gain: float = 2.0
+    ring_entry_preview_heading_gain: float = 0.80
+    ring_entry_preview_y_ratio: float = 0.40
     ring_entry_probe_seconds: float = 0.30
     ring_entry_probe_extend_enabled: int = 1
     ring_entry_probe_max_seconds: float = 0.90
@@ -417,6 +419,10 @@ class PatrolTuning:
             raise ValueError("ring dash blind recovery duration must be in (0, 2]")
         if not 0 < self.ring_entry_latch_max_distance_m <= self.ring_entry_approach_max_m:
             raise ValueError("entry latch travel must be positive and within approach budget")
+        if not 0 < self.ring_entry_preview_heading_gain <= 3.:
+            raise ValueError("entry preview heading gain must be in (0, 3]")
+        if not .2 <= self.ring_entry_preview_y_ratio <= .7:
+            raise ValueError("entry preview target row must be in [0.2, 0.7]")
         if not 0 < self.ring_entry_preview_gain <= 5.:
             raise ValueError("entry preview gain must be in (0, 5]")
         if not 0 < self.ring_entry_evidence_seconds <= .5:
@@ -1634,16 +1640,19 @@ class CrosswalkPreview:
 class CourseProgress:
     """Per-lap receipts. No timeout, visual zebra, or numeric counter mints one.
 
-    Step slots are intentionally non-blocking SKIPPED_TEST, never jump success.
-    Original step implementation remains separate and frozen.
+    Menu 4 skips steps. Menu 8 requires this lap's sequence to hand
+    motion back to patrol before accepting ring and finish receipts.
     """
     def __init__(self):
         self.lap=0
         self.steps=["SKIPPED_TEST","PENDING"]
+        self.steps_required=False
         self.rings=[False,False]
         self.zebras=[False,False]
 
     def confirm_ring(self):
+        if self.steps_required and self.steps[self.lap] != "SEQUENCE_DONE":
+            return False
         if self.rings[self.lap] or (self.lap==1 and not self.zebras[0]):
             return False
         self.rings[self.lap]=True
@@ -1659,16 +1668,17 @@ class CourseProgress:
         if self.lap!=0 or not self.zebras[0]:
             return False
         self.lap=1
-        self.steps[1]="SKIPPED_TEST"
+        self.steps[1]="PENDING" if self.steps_required else "SKIPPED_TEST"
         return True
 
     @property
     def finish_allowed(self):
-        return self.lap==1 and all(self.rings) and all(self.zebras)
+        return (self.lap==1 and all(self.rings) and all(self.zebras)
+                and (not self.steps_required or self.steps==["SEQUENCE_DONE"]*2))
 
 
 class RoundaboutRouter:
-    """Strict per-lap receipts: skipped step -> ring -> zebra, twice -> finish."""
+    """Strict per-lap receipts: step slot -> ring -> zebra, twice -> finish."""
     def __init__(self):
         self.phase="SEEK"
         self.started_at=self.last_time=self.phase_at=None
@@ -2450,7 +2460,7 @@ class RoundaboutRouter:
               and abs(path.near_error-path.mid_error)<=tuning.roundabout_path_agreement):
             self._release_ring(now,tuning,"visual_exit")
 
-    def motion_override(self,now,tuning,pose=None,path=None,entry_branch_visible=False):
+    def motion_override(self,now,tuning,pose=None,path=None,entry_branch_visible=False,entry_preview_visible=False):
         if self.phase=="FINISH_RUN" and (not self.course.finish_allowed or not self.finish_authorized):
             self.fault="finish_without_ordered_receipts"
             return 0.,0.,"unauthorized_finish"
@@ -2484,9 +2494,12 @@ class RoundaboutRouter:
                     return 0., 0., "roundabout_entry_release"
                 return speed, min(tuning.roundabout_search_turn_rad_s, tuning.max_turn_rad_s), "roundabout_left_acquire"
             probe_age = now - self.phase_at
+            if probe_age >= tuning.roundabout_entry_acquire_max_seconds:
+                self._release_ring(now,tuning,"entry_no_route_abort")
+                return 0.,0.,"roundabout_entry_release"
             if probe_age >= tuning.ring_entry_probe_seconds:
                 extension = min(.25, tuning.roundabout_path_dropout_seconds)
-                pending = visual or entry_branch_visible
+                pending = visual or entry_branch_visible or entry_preview_visible
                 # The diverging branch is only visible for a few frames while
                 # the car ramps at 1.2 rad/s; after it leaves the frame the
                 # pre-turn guide no longer describes this camera pose. Once the
@@ -2512,6 +2525,10 @@ class RoundaboutRouter:
                         pending = False
                         turn_limited = True
                         self.route_status = "entry_probe_turn_limit"
+                # Real current guidance can finish the existing acquisition
+                # contract; it never extends blind probing or marks completion.
+                if visual or entry_preview_visible:
+                    max_age=tuning.roundabout_entry_acquire_max_seconds
                 if not pending or probe_age >= max_age:
                     if turn_limited and probe_age < max_age:
                         reason = "entry_probe_turn_limit"
@@ -2755,6 +2772,7 @@ class ApproachMainRecovery:
         self.missing_since=None
         self.active=False
         self.good_frames=0
+        self.released_at=None
         self.reason="inactive"
 
     @staticmethod
@@ -2767,6 +2785,7 @@ class ApproachMainRecovery:
             self.reset()
             return False
         if phase=="APPROACH":
+            self.released_at=None
             if self.trusted_main(path):
                 self.last_main_at=now
                 # Geometry of this main route, never a previous search command.
@@ -2784,8 +2803,18 @@ class ApproachMainRecovery:
             expired=now-self.missing_since>=tuning.ring_approach_main_hold_seconds
             self.reason="main_lost_release" if expired else "main_gap_bridge"
             return expired
+        fresh=(path.valid and path.route_observed and not path.rescue and not path.handoff)
+        if self.reason=="handoff_expired" and fresh:
+            self.reset()
         if self.active:
-            fresh=(path.valid and path.route_observed and not path.rescue and not path.handoff)
+            if self.released_at is None:
+                self.released_at=now
+            if now-self.released_at>=tuning.ring_approach_main_hold_seconds:
+                last_main_turn=self.turn
+                self.reset()
+                self.turn=last_main_turn  # direction only; no renewed visual timestamp
+                self.reason="handoff_expired"
+                return False
             self.good_frames=self.good_frames+1 if fresh else 0
             if self.good_frames>=tuning.reacquire_confirm_frames:
                 self.reset()

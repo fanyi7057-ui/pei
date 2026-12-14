@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in patrol/ring test. Existing race/step source files stay unchanged."""
+"""Source-launched patrol; only the dedicated competition launch enables jumps."""
 import os
 import math
 from dataclasses import replace
@@ -168,7 +168,7 @@ class PatrolVision(base.CourseVision):
         work = cv2.resize(crop_patrol_frame(frame,tuning), (base.PROCESS_WIDTH, base.PROCESS_HEIGHT), interpolation=cv2.INTER_AREA)
         height, width = work.shape[:2]
         # Share masks across tracking and ordered ring/zebra tasks. Never run
-        # depth or jump methods; the validated original step files stay frozen.
+        # depth or jump methods in the path estimator.
         if tuning.black_enabled or tuning.roundabout_enabled or tuning.crosswalk_enabled:
             dark, events, hsv, _blue = self._make_dark_mask(work)
         else:
@@ -631,6 +631,8 @@ class PatrolVision(base.CourseVision):
 
 
 class PatrolTestNode(base.WheelLegRaceNode):
+    step_bridge = None
+
     def __init__(self):
         self._patrol_ready = False
         config = Path(os.environ.get("PATROL_TUNING_FILE", str(Path(__file__).resolve().parents[1] / "config" / "patrol_test.yaml")))
@@ -653,6 +655,9 @@ class PatrolTestNode(base.WheelLegRaceNode):
             from patrol_recorder import PatrolRecorder
             self._patrol_recorder=PatrolRecorder(directory,Path(__file__).resolve().parents[1])
             self.get_logger().warn("行驶采集目录："+directory)
+        if os.environ.get("PATROL_STEPS") == "true":
+            from patrol_step_bridge import StepBridge
+            self.step_bridge = StepBridge(self, base)
         self._patrol_ready = True
         self.vision.snapshot_directory = Path.home()/"Two_patrol"/"log"/"vision_snapshots"
         self._set_patrol_posture()
@@ -660,7 +665,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
         self.create_subscription(base.Bool, "/patrol_test_reset_course", self._on_patrol_reset_course, 10)
         self.get_logger().warn(
             f"巡线/环岛/横道V16（普通巡线V11基线，VV单帧4进5出）：普通目标速度={self.patrol_tuning.fixed_speed_m_s:.2f}m/s，确认环内倍率={self.patrol_tuning.roundabout_follow_speed_multiplier:.2f}；"
-            f"环岛={self.patrol_tuning.roundabout_enabled}，横道={self.patrol_tuning.crosswalk_enabled}；台阶1/2仅保留位置、测试跳过；两圈环岛/横道完成凭据齐全才冲线，失败/超时不越级。实时文件：{config}"
+            f"环岛={self.patrol_tuning.roundabout_enabled}，横道={self.patrol_tuning.crosswalk_enabled}；台阶自动执行={int(self.step_bridge is not None)}；两圈环岛/横道完成凭据齐全才冲线，失败/超时不越级。实时文件：{config}"
         )
 
     def _poll_live_tuning_file(self):
@@ -711,7 +716,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
         ), time.monotonic())
 
     def _on_step_execute_jump(self, _message):
-        # The inherited subscription must never arm the frozen jump controller.
+        # No external topic may bypass the local depth and alignment checks.
         return
 
     def _on_odom(self,message):
@@ -746,7 +751,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
         return None
 
     def _on_step_detection(self, _message):
-        return
+        if self.step_bridge is not None:
+            super()._on_step_detection(_message)
 
     def _on_patrol_stop(self, message):
         if not message.data:
@@ -758,11 +764,15 @@ class PatrolTestNode(base.WheelLegRaceNode):
             return
         self._wait_for_operator("人工重置新场")
         self.vision.reset_course()
+        if self.step_bridge is not None:
+            self.step_bridge.reset()
         self.patrol_watcher.signature=None
         self.get_logger().warn("任务已重置到起点：环岛/横道次数清零；放回起点后输入1开始，不会自行运动")
 
     def _wait_for_operator(self, reason):
         self._publish_zero()
+        if self.step_bridge is not None:
+            self.step_bridge.interrupt()
         self.patrol_controller.reset()
         if hasattr(self,"_approach_recovery"):
             self._approach_recovery.reset()
@@ -782,6 +792,9 @@ class PatrolTestNode(base.WheelLegRaceNode):
             self.get_logger().warn("enabled=0，先修改实时文件再确认开始")
             return
         if self._patrol_ready and message.data:
+            if self.step_bridge is not None and self.step_bridge.interrupted:
+                self.get_logger().warn("跳台中断，请检查车况并放回起点，按3重置后再按1")
+                return
             router=getattr(self.vision,"router",None)
             if router is not None:
                 router.resume(time.monotonic(),clear_fault=True)
@@ -798,13 +811,18 @@ class PatrolTestNode(base.WheelLegRaceNode):
         try:
             self._run_control_cycle()
         except Exception as error:
-            self._fault_stop("control_exception", time.monotonic())
-            self.get_logger().error(f"普通巡线测试异常，已停车：{error}")
+            if self.step_bridge is not None:
+                self._wait_for_operator("跳台模式控制异常")
+            else:
+                self._fault_stop("control_exception", time.monotonic())
+            self.get_logger().error(f"控制异常，已停车：{type(error).__name__}: {error}")
 
     def _fault_stop(self, reason, now):
         """True data/process failures bypass all visual memory immediately."""
         self._publish_zero()
         if self._patrol_ready:
+            if self.step_bridge is not None and not self._step_done_this_lap:
+                self.step_bridge.interrupt()
             self.patrol_controller.reset()
             reset = getattr(self.vision, "reset_path", None)
             if reset is not None:
@@ -842,11 +860,17 @@ class PatrolTestNode(base.WheelLegRaceNode):
             return
         now = time.monotonic()
         tuning = self.patrol_tuning
-        # Preserve the original standing/start gate. Never execute the race
-        # state machine, _try_lock_step, or any jump/recovery method here.
+        # Stand/start gates have priority over both motion owners.
         if self._run_stand_gate(now) or self._run_start_cue(now):
             self.patrol_controller.reset()
             return
+        if self.step_bridge is not None:
+            if not tuning.enabled or self.step_bridge.interrupted:
+                self._wait_for_operator("完整比赛已停用或中断")
+                return
+            if self.step_bridge.tick(now):
+                return
+            tuning = self.step_bridge.route_tuning(tuning, now)
         self._publish_race_posture()
         if not tuning.enabled:
             self._publish_zero()
@@ -869,6 +893,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
             self._fault_stop("missing_frame", now)
             return
         self._last_processed_sequence = sequence
+        if self.step_bridge is not None and self.step_bridge.inspect(frame, captured_at):
+            return
         draw = base.SHOW_DEBUG and now-self._last_display_at >= 1/tuning.display_fps
         router = getattr(self.vision, "router", None)
         route_before = router.phase if router is not None else "SEEK"
@@ -913,16 +939,18 @@ class PatrolTestNode(base.WheelLegRaceNode):
             and router.crosswalk_parking_block_reason(done,tuning)=="armed"
             and crosswalk_preview.active(done,tuning))
         cue = getattr(self.vision, "dash_observation", None)
+        entry_preview_path=getattr(self.vision,"entry_preview",None)
+        entry_turn_target=(entry_preview_turn(entry_preview_path,base.PROCESS_WIDTH,base.PROCESS_HEIGHT,tuning)
+                           if router is not None and router.phase=="ENTRY" and entry_preview_path is not None else None)
+        entry_preview_guiding=entry_turn_target is not None
         override = router.motion_override(
             done, tuning, getattr(self.vision, "motion_pose", None), path=path,
             entry_branch_visible=bool(cue is not None and (cue.branch.valid or getattr(self.vision,"entry_sparse_frames",0)>=2)),
+            entry_preview_visible=entry_preview_guiding,
         ) if router is not None else None
-        if override is not None and override[2] == "roundabout_left_acquire":
-            entry_preview_path=getattr(self.vision,"entry_preview",None)
-            entry_turn_target=(entry_preview_turn(entry_preview_path,base.PROCESS_WIDTH,base.PROCESS_HEIGHT,tuning)
-                               if entry_preview_path is not None else None)
-            if entry_turn_target is not None:
-                override=(override[0],entry_turn_target,override[2])
+        entry_preview_guiding = entry_preview_guiding and router.phase == "ENTRY"
+        if override is not None and override[2] == "roundabout_left_acquire" and entry_preview_guiding:
+            override=(override[0],entry_turn_target,override[2])
         if (override is not None and override[2] == "roundabout_entry_release"
                 and router is not None and not router.fault):
             # The ring attempt ended. Reuse the current path/controller
@@ -1022,6 +1050,9 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 search_direction=router.entry_search_side
             if search_direction is None and (router is None or router.phase == "SEEK"):
                 search_direction=getattr(self,"_search_side_direction",None)
+                if (search_direction is None and approach_guard.reason=="handoff_expired"
+                        and abs(approach_guard.turn)>1e-4):
+                    search_direction=1 if approach_guard.turn>0 else -1
             if not hasattr(self,"_pre_loss_bend"):
                 self._pre_loss_bend=PreLossBendControl()
             bend_guard=self._pre_loss_bend
@@ -1097,7 +1128,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
             router.phase == "FOLLOW" or getattr(self, "_ring_had_guide", False)
             or getattr(router, "entry_visual_tracking", False)))
         ring_path_missing = in_ring and acquired_before and not owned_ring_path
-        if router is None or not base.ENABLE_MOTION or router.phase in ("EXIT", "SEEK_CROSSWALK", "FINISHED"):
+        if (router is None or not base.ENABLE_MOTION or entry_preview_guiding
+                or router.phase in ("EXIT", "SEEK_CROSSWALK", "FINISHED")):
             self._ring_loss_episode = False
         elif ring_path_missing or (not path.valid and router.entry_search_active(done, tuning)):
             self._ring_loss_episode = True
@@ -1274,7 +1306,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
             self._last_display_at = done
             labels = [
                 (f"V16 第{router.course.lap+1 if router is not None else 1}圈 {router.phase if router is not None else 'SEEK'}；横道 {router.crosswalk_count if router is not None else 0}/2", (0, 220, 255)),
-                (f"台阶本次跳过；任务{router.task_name if router is not None else 'none'}；环岛凭据{router.course.rings if router is not None else []}", (0,220,255)),
+                (f"台阶{router.course.steps[router.course.lap] if router is not None else '-'}；任务{router.task_name if router is not None else 'none'}；环岛凭据{router.course.rings if router is not None else []}", (0,220,255)),
                 (f"横道 条纹{getattr(self.vision,'crosswalk_diagnostics',{}).get('stripes',0)} 连续{router.parking_frames if router is not None else 0} 剩余{router.crosswalk_stop_remaining(done,tuning) if router is not None else 0.:.1f}s；{router.crosswalk_parking_block_reason(done,tuning) if router is not None else 'no_router'}", (0, 220, 255)),
                 (f"路径：{self.vision.source}  {mode}  可信度{path.confidence:.2f}", (0, 255, 0)),
                 (f"目标{tuning.fixed_speed_m_s:.2f}  输出{linear:.2f}m/s  转向{angular:+.2f}rad/s", (255, 255, 255)),

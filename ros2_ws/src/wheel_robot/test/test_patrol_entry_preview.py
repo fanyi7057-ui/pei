@@ -13,8 +13,9 @@ def sparse(x=100.):
 @pytest.mark.parametrize("x",[40.,100.,140.,160.,190.,240.])
 def test_preview_feedback_reduces_left_turn_as_branch_moves_right(x):
     t=PatrolTuning();w=entry_preview_turn(sparse(x),320,240,t)
-    assert w==pytest.approx(np.clip(-t.ring_entry_preview_gain*2*(x/320-.5),0.,t.roundabout_entry_turn_rad_s))
-    if x>=160:assert w==0.
+    assert 0. <= w <= min(t.roundabout_entry_turn_rad_s,t.max_turn_rad_s)
+    if x>=240:assert w==0.
+    if 100<=x<=190:assert w>0.  # a centred tip can still head left ahead
 
 
 @pytest.mark.parametrize("path",[None,PathEstimate(False),PathEstimate(True),
@@ -75,7 +76,7 @@ def test_real_node_centered_preview_keeps_forward_without_fixed_left_yaw(node_mo
     monkeypatch.setattr(node_module.base,"PROCESS_WIDTH",320,raising=False)
     monkeypatch.setattr(node_module.base,"PROCESS_HEIGHT",240,raising=False)
     r=RoundaboutRouter();r._phase("ENTRY",9.9);n.vision.router=r
-    n.vision.entry_preview=sparse(180.)
+    n.vision.entry_preview=PathEstimate(True,points=np.array([[180.,65.],[180.,105.]]))
     n.vision.estimate=lambda *a,**kw:PathEstimate(False)
     n.patrol_controller.last_command=(.3,0.);n.patrol_controller.last_time=9.97
     n._run_control_cycle()

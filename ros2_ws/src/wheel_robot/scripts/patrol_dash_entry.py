@@ -346,8 +346,8 @@ class ApproachMainTracker:
 def entry_preview_turn(path, width, height, tuning):
     """Aim at currently measured branch pixels, without extrapolating a near route.
 
-    None means no fresh guide. Zero means keep advancing rather than force a
-    left yaw when the owned branch has already moved to the image centre/right.
+    None means no fresh guide. Position and multi-point heading jointly steer
+    toward the branch; centring one point does not mean the bend is aligned.
     The caller supplies only this frame's direct or uniquely matched branch.
     """
     if path is None or not path.valid or path.points is None:
@@ -356,8 +356,11 @@ def entry_preview_turn(path, width, height, tuning):
     if len(points)<2 or not np.isfinite(points).all() or np.ptp(points[:,1])<.10*height:
         return None
     points=points[np.argsort(points[:,1])]
-    target_y=min(.60*height,points[-1,1])
+    target_y=min(tuning.ring_entry_preview_y_ratio*height,points[-1,1])
     x=float(np.interp(target_y,points[:,1],points[:,0]))
     error=2*(x/width-tuning.target_x_ratio)
-    return float(np.clip(-tuning.ring_entry_preview_gain*error,0.,
+    slope=float(np.polyfit(points[:,1]/height,points[:,0]/width,1)[0])
+    heading=float(np.arctan(slope))  # positive: observed route heads left ahead
+    return float(np.clip(-tuning.ring_entry_preview_gain*error
+                         +tuning.ring_entry_preview_heading_gain*heading,0.,
                          min(tuning.roundabout_entry_turn_rad_s,tuning.max_turn_rad_s)))
