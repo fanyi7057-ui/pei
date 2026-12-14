@@ -2074,6 +2074,38 @@ class CourseVision:
         )
 
 
+def step_alignment_turn(result, *, near_mid_only=False):
+    """Shared alignment steering, independent of posture and jump publishing."""
+    near, mid = float(result.near_error), float(result.mid_error)
+    if STEP_SPRINT_CALIBRATION_MODE or STEP_FIXED_SPRINT_ENABLED:
+        center = ((near + mid) / 2.0 if near_mid_only
+                  else (near + mid + float(result.far_error)) / 3.0)
+        position = STEP_CALIB_CENTER_KP * center
+    else:
+        position = STEP_ALIGN_CENTER_KP * near
+    signal = position + STEP_ALIGN_HEADING_KP * (mid - near)
+    return clamp(STEERING_SIGN * signal, -STEP_ALIGN_MAX_ANGULAR, STEP_ALIGN_MAX_ANGULAR)
+
+
+def step_alignment_speed(distance):
+    if math.isfinite(distance):
+        if distance <= STEP_STOP_DISTANCE_M + STEP_ALIGN_NEAR_STEP_HOLD_MARGIN:
+            return 0.0, "step_align_rotate_in_place"
+        if distance <= STEP_ALIGN_CREEP_DEPTH_M:
+            return STEP_ALIGN_CREEP_SPEED_M_S, "step_align_creep"
+        if distance <= STEP_ALIGN_SLOWDOWN_DEPTH_M:
+            return STEP_ALIGN_SLOW_SPEED_M_S, "step_align_slow"
+    return STEP_ALIGN_FORWARD_SPEED, "step_align_heading"
+
+
+def step_pose_turn(det):
+    return clamp(
+        STEP_DEPTH_ALIGN_EDGE_KP * float(det.edge_angle_rad)
+        - STEP_DEPTH_ALIGN_LATERAL_KP * float(det.lateral_offset_m),
+        -STEP_DEPTH_ALIGN_MAX_ANGULAR, STEP_DEPTH_ALIGN_MAX_ANGULAR,
+    )
+
+
 class WheelLegRaceNode(Node):
     NODE_NAME = "wheelleg_vision_race"
 
@@ -2861,7 +2893,7 @@ class WheelLegRaceNode(Node):
         return float(np.median(np.asarray(values, dtype=float)))
 
     def _step_aux_confirmation_ready(
-        self, result: VisionResult, detection: StepDetection, now: float
+        self, result: VisionResult, detection: StepDetection, now: float, *, continuous=False
     ) -> bool:
         """Confirm stable depth with optional pose or line support."""
         if self._step_aux_confirm_started_at <= 0.0:
@@ -2893,11 +2925,15 @@ class WheelLegRaceNode(Node):
                 <= STEP_AUX_MAX_LINE_HEADING_DELTA
         )
         waited = now - self._step_aux_confirm_started_at
-        depth_only_fallback = distance_stable and waited >= STEP_AUX_CONFIRM_MAX_WAIT_SECONDS
+        depth_only_fallback = not continuous and distance_stable and waited >= STEP_AUX_CONFIRM_MAX_WAIT_SECONDS
         supported = distance_stable and (pose_ok or line_ok or depth_only_fallback)
 
         if supported:
             self._step_aux_confirm_frames += 1
+        elif continuous:
+            self._step_aux_confirm_frames = 0
+            self._step_aux_confirm_latched = False
+            self._step_align_frames = 0
         else:
             self._step_aux_confirm_frames = max(0, self._step_aux_confirm_frames - 1)
         self._step_aux_confirm_reason = (
@@ -3161,7 +3197,8 @@ class WheelLegRaceNode(Node):
 
         return False
 
-    def _try_operator_gated_step(self, result: VisionResult, now: float) -> bool:
+    def _try_operator_gated_step(self, result: VisionResult, now: float,
+                                 *, patrol_alignment=None, fresh_pair=True) -> bool:
         """Take over after a confirmed depth detection.
 
         Version 5.1 deliberately does not depend on a hard-coded map distance or the accumulated
@@ -3189,14 +3226,27 @@ class WheelLegRaceNode(Node):
             + float(result.mid_error)
             + float(result.far_error)
         ) / 3.0
+        # Only the patrol bridge supplies current-frame support. Legacy
+        # operation retains its original three-band and yaw-memory gates.
+        assisted = patrol_alignment == "depth_assisted"
+        if assisted:
+            center_error = (float(result.near_error) + float(result.mid_error)) / 2.0
         line_aligned = (
-            bool(result.line_valid)
+            patrol_alignment in (None, "visual", "depth_assisted")
+            and bool(result.line_valid)
             and float(result.confidence) >= STEP_OPERATOR_ALIGN_MIN_CONFIDENCE
             and int(result.valid_bands) >= STEP_OPERATOR_ALIGN_MIN_VALID_BANDS
             and near_mid_delta <= STEP_OPERATOR_ALIGN_MAX_NEAR_MID_DELTA
-            and mid_far_delta <= STEP_OPERATOR_ALIGN_MAX_MID_FAR_DELTA
+            and (assisted or mid_far_delta <= STEP_OPERATOR_ALIGN_MAX_MID_FAR_DELTA)
             and abs(center_error) <= STEP_OPERATOR_ALIGN_MAX_CENTER_ERROR
         )
+        if not fresh_pair:
+            # Another RGB image can invalidate a streak, never extend one
+            # with the same depth observation.
+            if not line_aligned:
+                self._step_align_frames = 0
+                self._step_align_last_reason = "operator_rgb_alignment_lost"
+            return False
         if line_aligned:
             straight_yaw, _straight_source = self._step_heading_snapshot(now)
             if straight_yaw is not None:
@@ -3225,7 +3275,7 @@ class WheelLegRaceNode(Node):
                 and math.isfinite(c) and c >= STEP_RACE_CANDIDATE_MIN_CONFIDENCE
             )
             if current_valid:
-                if self._step_aux_confirmation_ready(result, det, now):
+                if self._step_aux_confirmation_ready(result, det, now, continuous=patrol_alignment is not None):
                     wait_det = det
                     wait_distance = d
                     wait_height = h
@@ -3235,7 +3285,7 @@ class WheelLegRaceNode(Node):
         # 85deg 到达时台阶可能已经贴得很近，detector 会出现 no-plane。
         # 此时允许短时间使用弯中最后一次 5/5 确认，并减去之后实际前进的 SEEK 里程。
         if (
-            wait_det is None
+            patrol_alignment is None and wait_det is None
             and self._step_aux_confirm_latched
             and self._step_preseen_this_lap
         ):
@@ -3278,14 +3328,14 @@ class WheelLegRaceNode(Node):
         self._step_waiting_alignment = True
         if line_aligned:
             self._step_align_frames += 1
+            method = "operator_depth_near_mid" if assisted else "operator_line_parallel"
             self._step_align_last_reason = (
-                "operator_line_parallel "
-                f"{self._step_align_frames}/{STEP_OPERATOR_ALIGN_CONFIRM_FRAMES} "
+                f"{method} {self._step_align_frames}/{STEP_OPERATOR_ALIGN_CONFIRM_FRAMES} "
                 f"dNM={near_mid_delta:.3f} dMF={mid_far_delta:.3f} "
                 f"center={center_error:+.3f}"
             )
         elif (
-            self._step_operator_straight_yaw is not None
+            patrol_alignment is None and self._step_operator_straight_yaw is not None
             and self._step_operator_straight_time > 0.0
             and now - self._step_operator_straight_time
                 <= STEP_OPERATOR_STRAIGHT_MEMORY_SECONDS
@@ -6290,29 +6340,7 @@ class WheelLegRaceNode(Node):
 
             if result.line_valid:
                 self._last_valid_line_time = now
-                heading_error = float(result.mid_error) - float(result.near_error)
-                if STEP_SPRINT_CALIBRATION_MODE or STEP_FIXED_SPRINT_ENABLED:
-                    # 继续复用已经实测能把车头摆正的控制：
-                    # 用 N/M/F 平均位置修正横向位置，near-mid 修正车头方向。
-                    center_error_now = (
-                        float(result.near_error)
-                        + float(result.mid_error)
-                        + float(result.far_error)
-                    ) / 3.0
-                    align_signal = (
-                        STEP_CALIB_CENTER_KP * center_error_now
-                        + STEP_ALIGN_HEADING_KP * heading_error
-                    )
-                else:
-                    align_signal = (
-                        STEP_ALIGN_CENTER_KP * float(result.near_error)
-                        + STEP_ALIGN_HEADING_KP * heading_error
-                    )
-                angular = clamp(
-                    STEERING_SIGN * align_signal,
-                    -STEP_ALIGN_MAX_ANGULAR,
-                    STEP_ALIGN_MAX_ANGULAR,
-                )
+                angular = step_alignment_turn(result)
                 self._last_good_angular = angular
                 self._have_previous_error = False
 
@@ -6332,29 +6360,7 @@ class WheelLegRaceNode(Node):
                     else live_distance
                 )
 
-                if (
-                    math.isfinite(control_distance)
-                    and control_distance
-                        <= STEP_STOP_DISTANCE_M + STEP_ALIGN_NEAR_STEP_HOLD_MARGIN
-                ):
-                    linear = 0.0
-                    mode = "step_align_rotate_in_place"
-                elif (
-                    math.isfinite(control_distance)
-                    and control_distance <= STEP_ALIGN_CREEP_DEPTH_M
-                ):
-                    linear = STEP_ALIGN_CREEP_SPEED_M_S
-                    mode = "step_align_creep"
-                elif (
-                    math.isfinite(control_distance)
-                    and control_distance <= STEP_ALIGN_SLOWDOWN_DEPTH_M
-                ):
-                    linear = STEP_ALIGN_SLOW_SPEED_M_S
-                    mode = "step_align_slow"
-                else:
-                    linear = STEP_ALIGN_FORWARD_SPEED
-                    mode = "step_align_heading"
-
+                linear, mode = step_alignment_speed(control_distance)
                 return linear, angular, mode
 
             # 5.14: once the step fills the camera, the RGB line commonly
@@ -6394,14 +6400,7 @@ class WheelLegRaceNode(Node):
                 and math.isfinite(float(getattr(det, "edge_angle_rad", float("nan"))))
                 and math.isfinite(float(getattr(det, "lateral_offset_m", float("nan"))))
             ):
-                edge_angle = float(det.edge_angle_rad)
-                lateral_offset = float(det.lateral_offset_m)
-                angular = clamp(
-                    STEP_DEPTH_ALIGN_EDGE_KP * edge_angle
-                    - STEP_DEPTH_ALIGN_LATERAL_KP * lateral_offset,
-                    -STEP_DEPTH_ALIGN_MAX_ANGULAR,
-                    STEP_DEPTH_ALIGN_MAX_ANGULAR,
-                )
+                angular = step_pose_turn(det)
                 self._last_good_angular = angular
                 self._have_previous_error = False
                 return 0.0, angular, "step_depth_pose_align"

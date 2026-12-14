@@ -14,6 +14,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.impl.implementation_singleton import rclpy_implementation
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
@@ -902,12 +904,17 @@ def main(args=None) -> None:
     node = StepDetector()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except rclpy_implementation.RCLError as exc:
+        # SIGINT can invalidate the context while a depth callback is publishing.
+        # Do not suppress publish failures while ROS is still running.
+        if rclpy.ok() or "publisher's context is invalid" not in str(exc):
+            raise
     finally:
         node.close_log()
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

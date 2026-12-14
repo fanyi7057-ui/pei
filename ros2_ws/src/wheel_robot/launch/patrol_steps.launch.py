@@ -2,7 +2,9 @@
 from pathlib import Path
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, EmitEvent, RegisterEventHandler, IncludeLaunchDescription
+from launch.actions import (
+    DeclareLaunchArgument, EmitEvent, ExecuteProcess, IncludeLaunchDescription, RegisterEventHandler,
+)
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -20,10 +22,17 @@ def generate_launch_description():
         name="astra_camera", namespace="camera", output="screen",
         parameters=[str(package / "config" / "astra_camera.yaml"),
                     {"enable_color": False, "enable_depth": True}])
-    detector = Node(package="wheel_robot", executable="step_detector_node.py",
+    # Use the detector next to this launch file even on non-symlink installs.
+    detector = ExecuteProcess(
+        cmd=[
+            "python3", str(package / "scripts" / "step_detector_node.py"),
+            "--ros-args", "-r", "__node:=step_detector",
+            "--params-file", str(package / "config" / "step_approach_test.yaml"),
+            "-p", "publish_debug_image:=false",
+            "-p", "enable_file_log:=false",
+        ],
         name="step_detector", output="screen",
-        parameters=[str(package / "config" / "step_approach_test.yaml"),
-                    {"publish_debug_image": False, "enable_file_log": False}])
+    )
     return LaunchDescription([
         DeclareLaunchArgument("enable_motion", default_value="false", choices=["false","true"]),
         DeclareLaunchArgument("start_base", default_value="false", choices=["false","true"]),

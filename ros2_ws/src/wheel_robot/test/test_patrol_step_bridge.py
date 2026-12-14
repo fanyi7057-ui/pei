@@ -47,12 +47,22 @@ def advance(n):
     n._latest_frame_time = n._last_odom_time = n.clock
 
 
+def observation(**overrides):
+    fields = dict(detected=True, height=.05, confidence=.96, distance=.8,
+                  pose_valid=True, edge_angle_rad=0., lateral_offset_m=0.)
+    return SimpleNamespace(**{**fields, **overrides})
+
+
+def sample(n, **fields):
+    advance(n)
+    n._on_step_detection(observation(**fields))
+    return n.step_bridge.inspect(n._latest_frame, n.clock)
+
+
 def approach(n, distance=.8):
     for _ in range(14):
-        advance(n)
-        n._on_step_detection(SimpleNamespace(detected=True, height=.05, confidence=.96,
-            distance=distance, pose_valid=True, edge_angle_rad=0., lateral_offset_m=0.))
-        if n.step_bridge.inspect(n._latest_frame, n.clock):
+        assert sample(n, distance=distance)
+        if n._step_state == "LOCKED" or distance < .5:
             return
     pytest.fail("step failed to acquire: "+n._step_align_last_reason)
 
@@ -135,13 +145,11 @@ def test_stale_odom_before_takeoff_will_not_pulse(rig):
     rig._publish_step_aux.assert_not_called()
 
 
-def test_unaligned_detection_stays_in_patrol(rig):
+def test_depth_alone_takes_ownership_without_blind_motion(rig):
     rig._latest_frame[:] = 240
     for _ in range(15):
-        advance(rig)
-        rig._on_step_detection(SimpleNamespace(detected=True, height=.05, confidence=.96,
-            distance=.85, pose_valid=True, edge_angle_rad=0., lateral_offset_m=0.))
-        assert not rig.step_bridge.inspect(rig._latest_frame,rig.clock)
+        assert sample(rig, distance=.85)
+        assert rig._last_command == (0., 0.)
     assert rig._step_state == "IDLE"
     rig._publish_step_aux.assert_not_called()
 
@@ -164,8 +172,7 @@ def test_real_control_timer_returns_to_tracking_after_landing(rig, recording):
         n._patrol_recorder.error = None
     for _ in range(170):
         advance(n)
-        n._on_step_detection(SimpleNamespace(detected=True, height=.05, confidence=.96,
-            distance=.8, pose_valid=True, edge_angle_rad=0., lateral_offset_m=0.))
+        n._on_step_detection(observation())
         n._run_control_cycle()
         if n._step_done_this_lap and n._last_command[0] > 0.:
             break
@@ -174,6 +181,130 @@ def test_real_control_timer_returns_to_tracking_after_landing(rig, recording):
     assert n.vision.source == "black"
     if recording:
         rows = [call.args[2] for call in n._patrol_recorder.submit.call_args_list]
-        assert {"JUMP","LAND","POST_FORWARD"} <= {row["step_state"] for row in rows}
+        assert {"ALIGN","LOCKED","JUMP","LAND","POST_FORWARD"} <= {row["step_state"] for row in rows}
+        assert rows[0]["step_pose_valid"] and rows[0]["step_height"] == .05
+        locked = next(row for row in rows if row["step_state"] == "LOCKED")
+        assert locked["step_align_frames"] == 5 and "5/5" in locked["step_reason"]
         assert rows[-1]["phase"] == "SEEK"
         assert len({row["sequence"] for row in rows}) == len(rows)
+
+
+@pytest.mark.parametrize("distance,speed", [(1.03, .045), (.82, .03), (.74, .015), (.51, .015)])
+def test_exclusive_alignment_uses_donor_speed_and_turn_cap(rig, distance, speed):
+    rig._latest_frame[:] = 240
+    rig._latest_frame[:, 215:225] = 0
+    rig._last_command = (.65, -1.2)
+    assert sample(rig, distance=distance)
+    assert rig._last_command[0] == speed
+    assert 0 < rig._last_command[1] <= .34
+    rig._publish_step_aux.assert_not_called()
+
+
+def test_repeated_header_and_invalid_rgb_break_streak(rig):
+    n = rig
+    n.get_clock = Mock()
+    n.get_clock().now().nanoseconds = 2_000_000_000
+    header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=500_000_000))
+    assert not sample(n, header=header)  # arrived 0.5 seconds late
+    for i in range(8):
+        header = SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=920_000_000 + i*10_000_000))
+        assert sample(n, header=header)
+    assert n._step_align_frames == 4
+    assert sample(n, header=header)
+    assert n._step_align_frames == 4
+    n._latest_frame[:] = 240
+    assert sample(n, header=header)
+    assert n._step_align_frames == 0 and n._last_command == (0., 0.)
+    n._latest_frame[:, 315:325] = 0
+    assert sample(n) and n._step_align_frames == 1 and n._step_state == "IDLE"
+
+
+@pytest.mark.parametrize("overrides,allowed", [
+    ({}, True), ({"pose_valid": False}, False), ({"confidence": .60}, False),
+    ({"distance": .94}, False), ({"edge_angle_rad": .16}, False),
+    ({"lateral_offset_m": -.09}, False), ({"edge_angle_rad": float("nan")}, False),
+])
+def test_far_band_disagreement_requires_pose_and_current_line(rig, overrides, allowed):
+    n = rig
+    real = n.vision.process(n._latest_frame, roundabout=False,
+                            use_dynamic_offset=False, show_yellow_debug=False)
+    real.far_error = .45
+    n.vision.process = Mock(return_value=real)
+    n._step_operator_straight_yaw = 0.
+    n._step_operator_straight_time = n.clock
+    for _ in range(8):
+        assert sample(n, **overrides)
+        assert n._step_state == "IDLE"
+    if allowed:
+        assert n._step_align_frames == 4 and "depth_near_mid" in n._step_align_last_reason
+    assert sample(n, **overrides)
+    assert (n._step_state == "LOCKED") == allowed
+    if not allowed:
+        assert n._step_align_frames == 0
+        n._publish_step_aux.assert_not_called()
+
+
+def test_near_and_mid_must_be_observed_even_with_perfect_pose(rig):
+    n = rig
+    real = n.vision.process(n._latest_frame, roundabout=False,
+                            use_dynamic_offset=False, show_yellow_debug=False)
+    n.vision._previous_band_x[3:5] = [None, None]
+    n.vision.process = Mock(return_value=real)
+    for _ in range(12):
+        assert sample(n)
+        assert n._last_command == (0., 0.) and n._step_align_frames == 0
+
+
+def test_no_plane_stops_without_new_rgb_and_cannot_resume_blindly(rig):
+    n = rig
+    assert sample(n, distance=.51)
+    advance(n)
+    n._on_step_detection(observation(detected=False, distance=float("nan")))
+    assert not n.step_bridge.tick(n.clock)
+    assert n._last_command == (0., 0.)
+    assert n.step_bridge.inspect(n._latest_frame, n.clock)
+    n.clock += .81
+    n._last_odom_time = n.clock
+    assert n.step_bridge.tick(n.clock)
+    assert n.step_bridge.interrupted and n._last_command == (0., 0.)
+    assert n.vision.router.course.steps[0] == "INTERRUPTED"
+    n._publish_step_aux.assert_not_called()
+
+
+def test_two_depth_gaps_require_fresh_reconfirmation(rig):
+    n = rig
+    for _ in range(8):
+        assert sample(n)
+    assert n._step_align_frames == 4
+    for _ in range(2):
+        assert sample(n, detected=False, distance=float("nan"))
+        assert n._step_align_frames == 0 and not n._step_depth_history
+        for _ in range(3):
+            assert sample(n)
+            assert n._last_command == (0., 0.)
+    for _ in range(5):
+        assert sample(n) and n._step_state == "IDLE"
+    assert sample(n) and n._step_state == "LOCKED"
+
+
+def test_unstable_range_cannot_finish_an_existing_streak(rig):
+    for _ in range(8):
+        assert sample(rig)
+    assert rig._step_align_frames == 4
+    assert sample(rig, distance=.55)
+    assert rig._step_align_frames == 0 and rig._step_state == "IDLE"
+
+
+def test_align_timeout_or_camera_failure_requires_reset(rig):
+    n = rig
+    n._latest_frame[:] = 240
+    assert sample(n)
+    n.clock += 5.1
+    assert sample(n)
+    assert n.step_bridge.interrupted and n._last_command == (0., 0.)
+    n.step_bridge.reset()
+    assert sample(n)
+    n._patrol_ready = True
+    del n._fault_stop
+    n._fault_stop("camera_timeout", n.clock)
+    assert n.step_bridge.interrupted and n._last_command == (0., 0.)
