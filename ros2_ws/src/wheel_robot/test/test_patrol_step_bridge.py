@@ -146,7 +146,8 @@ def test_unaligned_detection_stays_in_patrol(rig):
     rig._publish_step_aux.assert_not_called()
 
 
-def test_real_control_timer_returns_to_tracking_after_landing(rig):
+@pytest.mark.parametrize("recording", [False, True])
+def test_real_control_timer_returns_to_tracking_after_landing(rig, recording):
     n = rig
     n._patrol_ready = True
     n._run_stand_gate = n._run_start_cue = lambda now: False
@@ -156,7 +157,11 @@ def test_real_control_timer_returns_to_tracking_after_landing(rig):
     n._last_display_at = float("inf")
     n._debug_window_ready = False
     n._capture_fps = n._process_fps = n._display_fps = 0.
-    n._patrol_recorder = None
+    n._patrol_recorder = Mock() if recording else None
+    if recording:
+        del n._record_active_step_frame
+        n._record_raw_frame = n._record_frame = Mock()
+        n._patrol_recorder.error = None
     for _ in range(170):
         advance(n)
         n._on_step_detection(SimpleNamespace(detected=True, height=.05, confidence=.96,
@@ -167,3 +172,8 @@ def test_real_control_timer_returns_to_tracking_after_landing(rig):
     assert n._step_done_this_lap and n._last_command[0] > 0.
     assert n.vision.router.phase == "SEEK"
     assert n.vision.source == "black"
+    if recording:
+        rows = [call.args[2] for call in n._patrol_recorder.submit.call_args_list]
+        assert {"JUMP","LAND","POST_FORWARD"} <= {row["step_state"] for row in rows}
+        assert rows[-1]["phase"] == "SEEK"
+        assert len({row["sequence"] for row in rows}) == len(rows)

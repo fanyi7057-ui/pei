@@ -650,12 +650,13 @@ class PatrolTestNode(base.WheelLegRaceNode):
         self._capture_fps = self._process_fps = self._display_fps = 0.
         self._last_patrol_log = 0.
         self._patrol_recorder=None
+        steps_enabled = os.environ.get("PATROL_STEPS") == "true"
         directory=os.environ.get("PATROL_RECORD_DIR")
         if directory:
             from patrol_recorder import PatrolRecorder
-            self._patrol_recorder=PatrolRecorder(directory,Path(__file__).resolve().parents[1])
+            self._patrol_recorder=PatrolRecorder(directory,Path(__file__).resolve().parents[1],steps_enabled=steps_enabled)
             self.get_logger().warn("行驶采集目录："+directory)
-        if os.environ.get("PATROL_STEPS") == "true":
+        if steps_enabled:
             from patrol_step_bridge import StepBridge
             self.step_bridge = StepBridge(self, base)
         self._patrol_ready = True
@@ -714,6 +715,32 @@ class PatrolTestNode(base.WheelLegRaceNode):
         self._posture_transition.set_target(base.RacePosture.from_values(
             t.posture_height_m, t.posture_roll_deg, t.posture_pitch_deg, t.posture_slide_m,
         ), time.monotonic())
+
+    def _step_diagnostics(self):
+        if self.step_bridge is None:
+            return {"step_state": "DISABLED"}
+        det = self._latest_step_detection
+        return dict(step_state=self._step_state,
+                    step_detected=int(det is not None and det.detected),
+                    step_distance=det.distance if det is not None else "",
+                    step_align_frames=self._step_align_frames,
+                    step_reason=self._step_align_last_reason)
+
+    def _record_active_step_frame(self, linear, angular, mode, now):
+        super()._record_active_step_frame(linear, angular, mode, now)
+        recorder = getattr(self, "_patrol_recorder", None)
+        if recorder is None:
+            return
+        with self._frame_lock:
+            frame, seq, captured = self._latest_frame, self._frame_sequence, self._latest_frame_time
+        if frame is None or seq == self._last_processed_sequence:
+            return
+        self._last_processed_sequence = seq
+        recorder.submit(frame, None, dict(
+            _tuning=self.patrol_tuning, capture_monotonic=captured,
+            control_monotonic=time.monotonic(), sequence=seq, source="step",
+            mode=mode, phase="STEP", cmd_v=linear, cmd_w=angular,
+            **self._step_diagnostics()))
 
     def _on_step_execute_jump(self, _message):
         # No external topic may bypass the local depth and alignment checks.
@@ -1195,6 +1222,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
                      cw_preview_hits=crosswalk_preview.frames if crosswalk_preview is not None else 0,
                      approach_main_status=getattr(getattr(self.vision,"approach_main_tracker",None),"reason","unavailable"),
                      pre_brake=int(pre_brake_active),pre_reversal=int(pre_reversal_active),
+                     **self._step_diagnostics(),
                      **getattr(self.vision,"stage_ms",{}),
                      approach_recovery=approach_guard.reason,
                      entry_pixels=getattr(cue,"entry_match_status","unavailable"),

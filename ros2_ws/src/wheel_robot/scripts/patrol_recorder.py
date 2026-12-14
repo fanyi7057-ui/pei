@@ -13,14 +13,18 @@ import cv2
 
 
 class PatrolRecorder:
-    def __init__(self,directory,package):
+    def __init__(self,directory,package,steps_enabled=False):
         self.directory=Path(directory);self.directory.mkdir(parents=True,exist_ok=False)
         self.queue=queue.Queue(maxsize=4);self.stop=threading.Event()
         self.submitted=self.dropped=self.saved=0;self.error=None
         provenance={"started_wall_time":time.time(),"video_nominal_fps":30,"timestamp_note":"CSV monotonic capture times are authoritative; AVI playback time is not elapsed time","source_sha256":{}}
+        provenance["steps_enabled"]=steps_enabled
         for name in ("patrol_contour_runtime.py","patrol_contour_test.py","icn.py","patrol_dash_entry.py","patrol_recorder.py"):
             path=Path(package)/'scripts'/name
             provenance['source_sha256'][name]=hashlib.sha256(path.read_bytes()).hexdigest()
+        if steps_enabled:
+            path=Path(package)/"scripts"/"patrol_step_bridge.py"
+            provenance["source_sha256"][path.name]=hashlib.sha256(path.read_bytes()).hexdigest()
         shutil.copy2(Path(package)/'config/patrol_test.yaml',self.directory/'initial_config.yaml')
         self.config_path=Path(package)/'config/patrol_test.yaml';self.config_digest=None
         (self.directory/'provenance.json').write_text(json.dumps(provenance,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -38,7 +42,7 @@ class PatrolRecorder:
         writer=None;last_sample=-float('inf');last_config=-float('inf');last_tuning=None
         try:
             with (self.directory/'frames.csv').open('w',newline='',encoding='utf-8') as f:
-                fields=['video_frame','capture_monotonic','control_monotonic','sequence','source','mode','phase','reason','error','near','mid','far','far_bend','bend_slow','straight_limited','confidence','cmd_v','cmd_w','queue_dropped','config_sha256','cw_stripes','cw_good_rows','cw_hits','cw_stop_count','cw_remaining','cw_block','cw_preview','cw_preview_hits','approach_main_status','approach_recovery','entry_pixels','mask_ms','events_ms','black_ms','road_ms','route_ms','contour_ms','select_ms','debug_ms','pre_brake','pre_reversal','entry_latched']
+                fields=['video_frame','capture_monotonic','control_monotonic','sequence','source','mode','phase','reason','error','near','mid','far','far_bend','bend_slow','straight_limited','confidence','cmd_v','cmd_w','queue_dropped','config_sha256','cw_stripes','cw_good_rows','cw_hits','cw_stop_count','cw_remaining','cw_block','cw_preview','cw_preview_hits','approach_main_status','approach_recovery','entry_pixels','mask_ms','events_ms','black_ms','road_ms','route_ms','contour_ms','select_ms','debug_ms','pre_brake','pre_reversal','entry_latched','step_state','step_detected','step_distance','step_align_frames','step_reason']
                 rows=csv.DictWriter(f,fieldnames=fields);rows.writeheader()
                 while not self.stop.is_set() or not self.queue.empty():
                     try:frame,debug,row=self.queue.get(timeout=.1)
