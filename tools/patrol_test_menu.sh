@@ -63,11 +63,13 @@ if [[ "${1:-}" == --steps ]]; then
     [[ -s "$required" ]] || { printf '缺少跳台文件 %s，未启动。\n' "$required"; exit 1; }
   done
   if ! grep -q 'PATROL_STEPS' "$PATROL_WS/src/wheel_robot/launch/patrol_test.launch.py" ||
-     ! grep -q 'PATROL_STEPS' "$PATROL_WS/src/wheel_robot/scripts/patrol_contour_test.py"; then
+     ! grep -q 'li_511_motion' "$PATROL_WS/src/wheel_robot/scripts/patrol_contour_test.py" ||
+     ! grep -q 'def li_511_motion' "$PATROL_WS/src/wheel_robot/scripts/patrol_step_bridge.py" ||
+     ! grep -q 'class StepMotion:' "$PATROL_WS/src/wheel_robot/scripts/icn.py"; then
     printf '启动文件或控制器版本不支持跳台，未启动，请完整更新。\n'
     exit 1
   fi
-  printf '完整比赛：每圈深度确认且对正后自动助跑和跳跃，无需再次确认。落地找线后恢复当前巡线。请完成调零、使能、清场，保持遥控急停可用。跳台中断后须回到起点按3重置。\n'
+  printf 'J4 完整比赛采用 li-5.11 跳台。沿线复核深度，锁定后自动接近并直接起跳，落地找线后恢复巡线。请完成调零、使能、清场，保持遥控急停可用。跳台中断后须回到起点按3重置。\n'
 else
   printf '\n===== V16巡线＋环岛＋横道/终点（普通巡线V11，不执行台阶）=====\n'
 fi

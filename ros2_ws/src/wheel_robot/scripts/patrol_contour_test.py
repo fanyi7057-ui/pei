@@ -640,7 +640,12 @@ class PatrolTestNode(base.WheelLegRaceNode):
         self.patrol_tuning, message = self.patrol_watcher.poll()
         if self.patrol_tuning is None:
             raise ValueError(message)  # fail before any camera/control initialization
-        super().__init__()
+        steps_enabled = os.environ.get("PATROL_STEPS") == "true"
+        motion = None
+        if steps_enabled:
+            from patrol_step_bridge import StepBridge, li_511_motion
+            motion = li_511_motion(base)
+        super().__init__(step_motion=motion)
         self.vision = PatrolVision()
         self.patrol_controller = FixedSpeedController()
         self._last_display_at = -1e9
@@ -650,14 +655,12 @@ class PatrolTestNode(base.WheelLegRaceNode):
         self._capture_fps = self._process_fps = self._display_fps = 0.
         self._last_patrol_log = 0.
         self._patrol_recorder=None
-        steps_enabled = os.environ.get("PATROL_STEPS") == "true"
         directory=os.environ.get("PATROL_RECORD_DIR")
         if directory:
             from patrol_recorder import PatrolRecorder
             self._patrol_recorder=PatrolRecorder(directory,Path(__file__).resolve().parents[1],steps_enabled=steps_enabled)
             self.get_logger().warn("行驶采集目录："+directory)
         if steps_enabled:
-            from patrol_step_bridge import StepBridge
             self.step_bridge = StepBridge(self, base)
         self._patrol_ready = True
         self.vision.snapshot_directory = Path.home()/"Two_patrol"/"log"/"vision_snapshots"
@@ -720,7 +723,9 @@ class PatrolTestNode(base.WheelLegRaceNode):
         if self.step_bridge is None:
             return {"step_state": "DISABLED"}
         det = self._latest_step_detection
-        return dict(step_state="ALIGN" if self.step_bridge.aligning else self._step_state,
+        bridge = self.step_bridge
+        now = time.monotonic()
+        return dict(step_state="CHECK" if bridge.checking else self._step_state,
                     step_detected=int(det is not None and det.detected),
                     step_distance=det.distance if det is not None else "",
                     step_height=getattr(det, "height", ""),
@@ -728,35 +733,26 @@ class PatrolTestNode(base.WheelLegRaceNode):
                     step_pose_valid=getattr(det, "pose_valid", ""),
                     step_edge_angle_rad=getattr(det, "edge_angle_rad", ""),
                     step_lateral_offset_m=getattr(det, "lateral_offset_m", ""),
-                    step_align_frames=self._step_align_frames,
-                    step_reason=self._step_align_last_reason)
+                    step_depth_age_s=bridge.age(now),
+                    step_depth_status=bridge.depth_status(now),
+                    step_rejected=bridge.reject_count, step_last_reject=bridge.last_reject,
+                    step_align_frames=self._step_aux_confirm_frames,
+                    step_reason=self._step_aux_confirm_reason)
 
-    def _report_step_alignment(self, frame, captured_at, result, mode, now, confirmation=None):
-        v, w = self._last_command
-        count = base.STEP_OPERATOR_ALIGN_CONFIRM_FRAMES if confirmation else self._step_align_frames
+    def _record_step_sample(self, frame, seq, captured, mode):
         recorder = getattr(self, "_patrol_recorder", None)
         if recorder is not None:
-            diagnostics = self._step_diagnostics()
-            if confirmation:
-                diagnostics.update(step_align_frames=count, step_reason=confirmation)
-            recorder.submit(frame, result.debug_frame, dict(
-                _tuning=self.patrol_tuning, capture_monotonic=captured_at,
-                control_monotonic=now, sequence=self._last_processed_sequence,
-                source="step", phase="STEP", mode=mode, cmd_v=v, cmd_w=w,
-                near=result.near_error, mid=result.mid_error, far=result.far_error,
-                confidence=result.confidence, **diagnostics))
-        if (base.SHOW_DEBUG and getattr(self, "_debug_window_ready", False)
-                and now - self._last_display_at >= 1 / self.patrol_tuning.display_fps):
-            self._last_display_at = now
-            labels = [
-                (f"跳台对正 {count}/{base.STEP_OPERATOR_ALIGN_CONFIRM_FRAMES}  {mode}", (0, 220, 255)),
-                (f"速度 {v:.3f}m/s  转向 {w:+.2f}rad/s", (255, 255, 255)),
-            ]
-            image = result.debug_frame if result.debug_frame is not None else frame
-            self._show_patrol_image(base.draw_overlay(image, labels, font_size=18, line_height=25))
+            recorder.submit(frame, None, dict(
+                _tuning=self.patrol_tuning, capture_monotonic=captured,
+                control_monotonic=time.monotonic(), sequence=seq, source="step",
+                mode=mode, phase="STEP", cmd_v=self._last_command[0], cmd_w=self._last_command[1],
+                **self._step_diagnostics()))
 
     def _record_active_step_frame(self, linear, angular, mode, now):
         super()._record_active_step_frame(linear, angular, mode, now)
+        self._record_latest_step_sample(mode)
+
+    def _record_latest_step_sample(self, mode):
         recorder = getattr(self, "_patrol_recorder", None)
         if recorder is None:
             return
@@ -765,11 +761,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
         if frame is None or seq == self._last_processed_sequence:
             return
         self._last_processed_sequence = seq
-        recorder.submit(frame, None, dict(
-            _tuning=self.patrol_tuning, capture_monotonic=captured,
-            control_monotonic=time.monotonic(), sequence=seq, source="step",
-            mode=mode, phase="STEP", cmd_v=linear, cmd_w=angular,
-            **self._step_diagnostics()))
+        self._record_step_sample(frame, seq, captured, mode)
 
     def _on_step_execute_jump(self, _message):
         # No external topic may bypass the local depth and alignment checks.
@@ -878,8 +870,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
 
     def _fault_stop(self, reason, now):
         """True data/process failures bypass all visual memory immediately."""
-        if self._patrol_ready and self.step_bridge is not None and self.step_bridge.aligning:
-            self._wait_for_operator("跳台对正中断 " + reason)
+        if self._patrol_ready and self.step_bridge is not None and self.step_bridge.checking:
+            self._wait_for_operator("跳台复核中断 " + reason)
             return
         self._publish_zero()
         if self._patrol_ready:
@@ -931,6 +923,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
                 self._wait_for_operator("完整比赛已停用或中断")
                 return
             if self.step_bridge.tick(now):
+                if self.step_bridge.holding_depth:
+                    self._record_latest_step_sample("step_depth_hold")
                 return
             tuning = self.step_bridge.route_tuning(tuning, now)
         self._publish_race_posture()
@@ -955,8 +949,6 @@ class PatrolTestNode(base.WheelLegRaceNode):
             self._fault_stop("missing_frame", now)
             return
         self._last_processed_sequence = sequence
-        if self.step_bridge is not None and self.step_bridge.inspect(frame, captured_at):
-            return
         draw = base.SHOW_DEBUG and now-self._last_display_at >= 1/tuning.display_fps
         router = getattr(self.vision, "router", None)
         route_before = router.phase if router is not None else "SEEK"
@@ -995,6 +987,10 @@ class PatrolTestNode(base.WheelLegRaceNode):
         if router is not None and router.fault:
             self.get_logger().error(f"PATROL_ROUTE_FAULT {router.fault}：不靠超时假装出环，回站立等待人工")
             self._wait_for_operator(router.fault)
+            return
+        if self.step_bridge is not None and self.step_bridge.inspect(done):
+            mode = "step_depth_hold" if self.step_bridge.holding_depth else "step_" + self._step_state.lower()
+            self._record_step_sample(frame, sequence, captured_at, mode)
             return
         crosswalk_preview=getattr(self.vision,"crosswalk_preview",None)
         crosswalk_preview_active=bool(router is not None and crosswalk_preview is not None
@@ -1229,6 +1225,17 @@ class PatrolTestNode(base.WheelLegRaceNode):
                     if blind_age >= tuning.ring_dash_recovery_turn_seconds
                     else "ring_dash_recovery")
         if router is not None and getattr(self, "_ring_loss_episode", False):
+            self.patrol_controller.last_command = (linear, angular)
+        if self.step_bridge is not None and self.step_bridge.checking:
+            # Keep the current steering controller through the bend. Do not
+            # start a blind line search next to a depth-confirmed obstacle.
+            if path.valid:
+                planned_target = min(planned_target, self.step_bridge.check_speed)
+                linear = min(linear, self.step_bridge.check_speed)
+                mode = "step_check_tracking"
+            else:
+                planned_target = linear = angular = 0.
+                mode = "step_check_wait_path"
             self.patrol_controller.last_command = (linear, angular)
         source = self.vision.source
         previous_source = getattr(self, "_previous_path_source", source)

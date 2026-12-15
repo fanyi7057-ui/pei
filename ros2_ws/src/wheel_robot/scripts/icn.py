@@ -2106,12 +2106,25 @@ def step_pose_turn(det):
     )
 
 
+@dataclass(frozen=True)
+class StepMotion:
+    approach_speed: float
+    jump_speed: float
+    trigger_lead: float
+    takeoff_seconds: float
+    direct_jump: bool = False
+
+
 class WheelLegRaceNode(Node):
     NODE_NAME = "wheelleg_vision_race"
 
-    def __init__(self) -> None:
+    def __init__(self, *, step_motion=None) -> None:
         super().__init__(self.NODE_NAME)
         apply_ros_parameters(self)
+        self._step_motion = step_motion or StepMotion(
+            STEP_APPROACH_SPEED_M_S, STEP_JUMP_FORWARD_SPEED_M_S,
+            STEP_JUMP_TRIGGER_LEAD_M, STEP_TAKEOFF_RUN_SECONDS,
+        )
         self._live_tuning = load_live_tuning_parameters(self)
         self._visual_step = VisualStepController()
         self._visual_step_result: Optional[VisionResult] = None
@@ -2168,7 +2181,8 @@ class WheelLegRaceNode(Node):
         self.create_subscription(Odometry, "/odom", self._on_odom, 10)
         self.create_subscription(Imu, STEP_IMU_TOPIC, self._on_imu, 20)
         self.create_subscription(
-            StepDetection, STEP_DETECTION_TOPIC, self._on_step_detection, 10
+            StepDetection, STEP_DETECTION_TOPIC, self._on_step_detection,
+            1 if self._step_motion.direct_jump else 10
         )
         self.create_subscription(
             Bool, "/step/execute_jump", self._on_step_execute_jump, 10
@@ -2408,10 +2422,10 @@ class WheelLegRaceNode(Node):
             "比赛程序已启动："
             f"巡线速度{FORWARD_SPEED:.2f}，最大转向{MAX_ANGULAR_SPEED:.2f}；"
             f"环岛速度{ROUNDABOUT_FORWARD_SPEED:.2f}，左转{ROUNDABOUT_ENTRY_LEFT_ANGULAR:.2f}；"
-            f"台阶冲刺{STEP_APPROACH_SPEED_M_S:.2f}，距离{STEP_FIXED_SPRINT_DISTANCE_M:.3f}，"
-            f"提前量{STEP_JUMP_TRIGGER_LEAD_M:.3f}，起跳助跑{STEP_TAKEOFF_RUN_SECONDS:.2f}s，"
+            f"台阶接近{self._step_motion.approach_speed:.2f}，跳跃速度{self._step_motion.jump_speed:.2f}，"
+            f"提前量{self._step_motion.trigger_lead:.3f}，额外助跑{self._step_motion.takeoff_seconds:.2f}s，"
             f"跳高{STEP_JUMP_MIN_HEIGHT_M:.2f}->{STEP_JUMP_MAX_HEIGHT_M:.2f}；"
-            f"手动确认跳跃={int(STEP_MANUAL_CONFIRM_BEFORE_JUMP)}"
+            f"手动确认跳跃={int(STEP_MANUAL_CONFIRM_BEFORE_JUMP and not self._step_motion.direct_jump)}"
         )
 
     # ------------------------------ camera ---------------------------------
@@ -2893,7 +2907,7 @@ class WheelLegRaceNode(Node):
         return float(np.median(np.asarray(values, dtype=float)))
 
     def _step_aux_confirmation_ready(
-        self, result: VisionResult, detection: StepDetection, now: float, *, continuous=False
+        self, result: VisionResult, detection: StepDetection, now: float, *, patrol=False
     ) -> bool:
         """Confirm stable depth with optional pose or line support."""
         if self._step_aux_confirm_started_at <= 0.0:
@@ -2924,16 +2938,20 @@ class WheelLegRaceNode(Node):
             and abs(float(result.near_error) - float(result.mid_error))
                 <= STEP_AUX_MAX_LINE_HEADING_DELTA
         )
-        waited = now - self._step_aux_confirm_started_at
-        depth_only_fallback = not continuous and distance_stable and waited >= STEP_AUX_CONFIRM_MAX_WAIT_SECONDS
-        supported = distance_stable and (pose_ok or line_ok or depth_only_fallback)
+        # In automatic patrol a valid, visibly oblique edge cannot be
+        # overruled by the backup line or by elapsed time.
+        conflict = patrol and detection.pose_valid and not pose_ok
+        if patrol and (not distance_stable or detection.pose_valid or result.line_valid):
+            self._step_aux_confirm_started_at = 0.0
+        waited = now - self._step_aux_confirm_started_at if self._step_aux_confirm_started_at else 0.
+        depth_only_fallback = (
+            distance_stable and waited >= STEP_AUX_CONFIRM_MAX_WAIT_SECONDS
+            and (not patrol or (not detection.pose_valid and not result.line_valid))
+        )
+        supported = distance_stable and not conflict and (pose_ok or line_ok or depth_only_fallback)
 
         if supported:
             self._step_aux_confirm_frames += 1
-        elif continuous:
-            self._step_aux_confirm_frames = 0
-            self._step_aux_confirm_latched = False
-            self._step_align_frames = 0
         else:
             self._step_aux_confirm_frames = max(0, self._step_aux_confirm_frames - 1)
         self._step_aux_confirm_reason = (
@@ -3136,11 +3154,11 @@ class WheelLegRaceNode(Node):
 
         self._set_step_state(
             "LOCKED",
-            f"台阶姿态已摆正，按深度锁定：还需前进{target_travel:.2f}m",
+            f"台阶已确认，按深度锁定接近目标 {target_travel:.2f}m",
         )
         self.get_logger().warn(
             "DEPTH_POSE_LOCK: reason=%s depth=%.3fm stop=%.3fm "
-            "target=%.3fm h=%.3fm conf=%.2f；台阶前沿已摆正，不再等待黑线"
+            "target=%.3fm h=%.3fm conf=%.2f，进入直线接近"
             % (
                 reason,
                 distance,
@@ -3197,8 +3215,7 @@ class WheelLegRaceNode(Node):
 
         return False
 
-    def _try_operator_gated_step(self, result: VisionResult, now: float,
-                                 *, patrol_alignment=None, fresh_pair=True) -> bool:
+    def _try_operator_gated_step(self, result: VisionResult, now: float) -> bool:
         """Take over after a confirmed depth detection.
 
         Version 5.1 deliberately does not depend on a hard-coded map distance or the accumulated
@@ -3226,27 +3243,14 @@ class WheelLegRaceNode(Node):
             + float(result.mid_error)
             + float(result.far_error)
         ) / 3.0
-        # Only the patrol bridge supplies current-frame support. Legacy
-        # operation retains its original three-band and yaw-memory gates.
-        assisted = patrol_alignment == "depth_assisted"
-        if assisted:
-            center_error = (float(result.near_error) + float(result.mid_error)) / 2.0
         line_aligned = (
-            patrol_alignment in (None, "visual", "depth_assisted")
-            and bool(result.line_valid)
+            bool(result.line_valid)
             and float(result.confidence) >= STEP_OPERATOR_ALIGN_MIN_CONFIDENCE
             and int(result.valid_bands) >= STEP_OPERATOR_ALIGN_MIN_VALID_BANDS
             and near_mid_delta <= STEP_OPERATOR_ALIGN_MAX_NEAR_MID_DELTA
-            and (assisted or mid_far_delta <= STEP_OPERATOR_ALIGN_MAX_MID_FAR_DELTA)
+            and mid_far_delta <= STEP_OPERATOR_ALIGN_MAX_MID_FAR_DELTA
             and abs(center_error) <= STEP_OPERATOR_ALIGN_MAX_CENTER_ERROR
         )
-        if not fresh_pair:
-            # Another RGB image can invalidate a streak, never extend one
-            # with the same depth observation.
-            if not line_aligned:
-                self._step_align_frames = 0
-                self._step_align_last_reason = "operator_rgb_alignment_lost"
-            return False
         if line_aligned:
             straight_yaw, _straight_source = self._step_heading_snapshot(now)
             if straight_yaw is not None:
@@ -3275,7 +3279,7 @@ class WheelLegRaceNode(Node):
                 and math.isfinite(c) and c >= STEP_RACE_CANDIDATE_MIN_CONFIDENCE
             )
             if current_valid:
-                if self._step_aux_confirmation_ready(result, det, now, continuous=patrol_alignment is not None):
+                if self._step_aux_confirmation_ready(result, det, now):
                     wait_det = det
                     wait_distance = d
                     wait_height = h
@@ -3285,7 +3289,7 @@ class WheelLegRaceNode(Node):
         # 85deg 到达时台阶可能已经贴得很近，detector 会出现 no-plane。
         # 此时允许短时间使用弯中最后一次 5/5 确认，并减去之后实际前进的 SEEK 里程。
         if (
-            patrol_alignment is None and wait_det is None
+            wait_det is None
             and self._step_aux_confirm_latched
             and self._step_preseen_this_lap
         ):
@@ -3328,14 +3332,14 @@ class WheelLegRaceNode(Node):
         self._step_waiting_alignment = True
         if line_aligned:
             self._step_align_frames += 1
-            method = "operator_depth_near_mid" if assisted else "operator_line_parallel"
             self._step_align_last_reason = (
-                f"{method} {self._step_align_frames}/{STEP_OPERATOR_ALIGN_CONFIRM_FRAMES} "
+                "operator_line_parallel "
+                f"{self._step_align_frames}/{STEP_OPERATOR_ALIGN_CONFIRM_FRAMES} "
                 f"dNM={near_mid_delta:.3f} dMF={mid_far_delta:.3f} "
                 f"center={center_error:+.3f}"
             )
         elif (
-            patrol_alignment is None and self._step_operator_straight_yaw is not None
+            self._step_operator_straight_yaw is not None
             and self._step_operator_straight_time > 0.0
             and now - self._step_operator_straight_time
                 <= STEP_OPERATOR_STRAIGHT_MEMORY_SECONDS
@@ -4766,7 +4770,7 @@ class WheelLegRaceNode(Node):
                 f"程序认为已走 {self._step_commanded_traveled:.2f}m，"
                 f"还差 {self._step_remaining:.2f}m\n"
                 f"跳跃高度 {STEP_JUMP_MIN_HEIGHT_M:.2f}->{STEP_JUMP_MAX_HEIGHT_M:.2f}m，"
-                f"起跳提前量 {STEP_JUMP_TRIGGER_LEAD_M:.3f}m\n"
+                f"起跳提前量 {self._step_motion.trigger_lead:.3f}m\n"
                 "------------------------------------------------------------\n"
                 "位置合适：按回车跳。\n"
                 "车离台阶太近/撞台阶：把 JUMP_TRIGGER_LEAD 加大一点。\n"
@@ -4805,7 +4809,7 @@ class WheelLegRaceNode(Node):
             "到达起跳点，直接触发 /cmd_jump：v=%.2fm/s,pulse=%.2fs "
             "profile=%.2f->%.2fm heading=%s"
             % (
-                STEP_JUMP_FORWARD_SPEED_M_S,
+                self._step_motion.jump_speed,
                 STEP_JUMP_PULSE_SECONDS,
                 STEP_JUMP_MIN_HEIGHT_M,
                 STEP_JUMP_MAX_HEIGHT_M,
@@ -4819,22 +4823,23 @@ class WheelLegRaceNode(Node):
         self._step_jump_confirm_event.clear()
         self._set_step_state(
             "TAKEOFF_RUN",
-            f"起跳姿势直线助跑 {STEP_TAKEOFF_RUN_SECONDS:.2f}s：{reason}",
+            f"起跳姿势直线助跑 {self._step_motion.takeoff_seconds:.2f}s：{reason}",
         )
-        self._step_deadline = now + STEP_TAKEOFF_RUN_SECONDS
+        self._step_deadline = now + self._step_motion.takeoff_seconds
         self._step_stop_reason = (
-            f"TAKEOFF_RUN {STEP_TAKEOFF_RUN_SECONDS:.2f}s v="
-            f"{STEP_JUMP_FORWARD_SPEED_M_S:.2f}m/s"
+            f"TAKEOFF_RUN {self._step_motion.takeoff_seconds:.2f}s v="
+            f"{self._step_motion.jump_speed:.2f}m/s"
         )
         self.get_logger().warn(
             "起跳助跑开始：保持起跳姿势、v=%.2fm/s、直线航向 %.2fs，然后自动跳跃"
-            % (STEP_JUMP_FORWARD_SPEED_M_S, STEP_TAKEOFF_RUN_SECONDS)
+            % (self._step_motion.jump_speed, self._step_motion.takeoff_seconds)
         )
 
     def _capture_step_jump_heading(self, now: float) -> None:
-        """Keep the confirmed approach heading through takeoff and landing."""
+        """Use the takeoff IMU heading in 5.11, or the saved odometry target in legacy mode."""
         if (
-            self._step_target_yaw is not None
+            not self._step_motion.direct_jump
+            and self._step_target_yaw is not None
             and self._step_yaw_source == "odom"
             and self._step_odom_fresh(now)
             and math.isfinite(float(self._step_target_yaw))
@@ -5069,35 +5074,27 @@ class WheelLegRaceNode(Node):
             self._start_post_step_reacquire(now)
         self.get_logger().warn("台阶跳跃完成并恢复完毕：本圈镜头偏移已关闭，后续固定为0；重新交还给视觉循迹")
 
+    def _trigger_takeoff(self, now, reason):
+        if self._step_motion.direct_jump:
+            self._step_begin_jump(now)
+            self._publish_step_aux(True)
+            return self._step_motion.jump_speed, 0.0, "step_jump_early_pulse"
+        self._step_begin_takeoff_run(now, reason)
+        self._publish_step_aux(False)
+        return (self._step_motion.jump_speed, self._step_approach_heading_angular(now),
+                "step_takeoff_run_begin")
+
     def _step_command(self, now: float) -> Tuple[float, float, str]:
-        """锁定后复用 step_approach_test 的已验证接近/跳跃动作。
-
-        与独立测试保持一致：
-        - 固定冲刺按配置的提前量触发；5.26沿用5.24实车值0.035m；
-        - trigger_distance_source=commanded；
-        - APPROACH 平滑加速，并小幅收敛到停车前确认的直线航向；
-        - 到点保持起跳姿势和冲刺速度助跑0.15s；
-        - 助跑结束无缝触发 /cmd_jump=True；
-        - 跳跃脉冲 0.20s；
-        - LAND 以 0.30m/s 前行并继续保持起跳前航向。
-
-        比赛程序在 LAND 后先按保存航向稳定，再恢复视觉巡线。
-        """
+        """Run the configured approach, pulse and shared landing sequence."""
         state = self._step_state
 
         if state == "LOCKED":
             if self._step_target_travel <= (
-                STEP_POSITION_TOLERANCE_M + STEP_JUMP_TRIGGER_LEAD_M
+                STEP_POSITION_TOLERANCE_M + self._step_motion.trigger_lead
             ):
                 if self._request_manual_jump_confirm(now, "locked_target_too_short"):
                     return 0.0, 0.0, "step_wait_enter_to_jump"
-                self._step_begin_takeoff_run(now, "locked_target_too_short")
-                self._publish_step_aux(False)
-                return (
-                    STEP_JUMP_FORWARD_SPEED_M_S,
-                    self._step_approach_heading_angular(now),
-                    "step_takeoff_run_begin",
-                )
+                return self._trigger_takeoff(now, "locked_target_too_short")
 
             if now - self._step_lock_time < STEP_LOCK_HOLD_SECONDS:
                 self._publish_step_aux(False)
@@ -5122,12 +5119,12 @@ class WheelLegRaceNode(Node):
             self._step_last_approach_time = now
             if self._step_operator_auto_execute:
                 self._step_auto_velocity = min(
-                    STEP_APPROACH_SPEED_M_S,
+                    self._step_motion.approach_speed,
                     self._step_auto_velocity + STEP_OPERATOR_APPROACH_ACCEL_M_S2 * dt,
                 )
                 approach_speed = self._step_auto_velocity
             else:
-                approach_speed = STEP_APPROACH_SPEED_M_S
+                approach_speed = self._step_motion.approach_speed
             self._step_commanded_traveled += approach_speed * dt
 
             if STEP_TRIGGER_DISTANCE_SOURCE == "commanded":
@@ -5140,11 +5137,10 @@ class WheelLegRaceNode(Node):
 
             jump_trigger_margin = (
                 STEP_POSITION_TOLERANCE_M
-                + STEP_JUMP_TRIGGER_LEAD_M
+                + self._step_motion.trigger_lead
             )
             if self._step_remaining <= jump_trigger_margin:
-                # V1.50：提前发jump，而不是等前轮几乎撞到台阶才触发。
-                # 名义target仍是0.605m，仅把触发点提前STEP_JUMP_TRIGGER_LEAD_M。
+                # The live target is locked distance minus STEP_STOP_DISTANCE_M.
                 self._step_stop_reason = (
                     "EARLY_JUMP_TRIGGER remaining=%.3f <= %.3f "
                     "(tol=%.3f lead=%.3f)"
@@ -5152,18 +5148,12 @@ class WheelLegRaceNode(Node):
                         self._step_remaining,
                         jump_trigger_margin,
                         STEP_POSITION_TOLERANCE_M,
-                        STEP_JUMP_TRIGGER_LEAD_M,
+                        self._step_motion.trigger_lead,
                     )
                 )
                 if self._request_manual_jump_confirm(now, self._step_stop_reason):
                     return 0.0, 0.0, "step_wait_enter_to_jump"
-                self._step_begin_takeoff_run(now, self._step_stop_reason)
-                self._publish_step_aux(False)
-                return (
-                    STEP_JUMP_FORWARD_SPEED_M_S,
-                    self._step_approach_heading_angular(now),
-                    "step_takeoff_run_begin",
-                )
+                return self._trigger_takeoff(now, self._step_stop_reason)
 
             if (
                 STEP_MAX_APPROACH_SECONDS > 0.0
@@ -5182,6 +5172,10 @@ class WheelLegRaceNode(Node):
                     self._step_remaining,
                 )
             )
+            if self._step_motion.direct_jump:
+                self._step_yaw_error = 0.0
+                self._publish_step_aux(False)
+                return approach_speed, 0.0, "step_approach_tested"
             heading_angular = self._step_approach_heading_angular(now)
             self._publish_step_aux(False)
             return approach_speed, heading_angular, "step_approach_heading_hold"
@@ -5191,18 +5185,18 @@ class WheelLegRaceNode(Node):
                 self._step_begin_jump(now)
                 self._publish_step_aux(True)
                 return (
-                    STEP_JUMP_FORWARD_SPEED_M_S,
+                    self._step_motion.jump_speed,
                     self._step_jump_heading_angular(now, "jump"),
                     "step_jump_after_takeoff_run",
                 )
             remaining = max(0.0, self._step_deadline - now)
             self._step_stop_reason = (
                 f"TAKEOFF_RUN remaining={remaining:.2f}s "
-                f"v={STEP_JUMP_FORWARD_SPEED_M_S:.2f}m/s"
+                f"v={self._step_motion.jump_speed:.2f}m/s"
             )
             self._publish_step_aux(False)
             return (
-                STEP_JUMP_FORWARD_SPEED_M_S,
+                self._step_motion.jump_speed,
                 self._step_approach_heading_angular(now),
                 "step_takeoff_run_heading_hold",
             )
@@ -5216,7 +5210,7 @@ class WheelLegRaceNode(Node):
                 self._step_begin_takeoff_run(now, "manual_confirmed")
                 self._publish_step_aux(False)
                 return (
-                    STEP_JUMP_FORWARD_SPEED_M_S,
+                    self._step_motion.jump_speed,
                     self._step_approach_heading_angular(now),
                     "step_takeoff_run_after_enter",
                 )
@@ -5237,13 +5231,13 @@ class WheelLegRaceNode(Node):
                     )
                 self._publish_step_aux(False)
                 return (
-                    STEP_JUMP_FORWARD_SPEED_M_S * STEP_LANDING_SPEED_SCALE,
+                    self._step_motion.jump_speed * STEP_LANDING_SPEED_SCALE,
                     self._step_jump_heading_angular(now, "land"),
                     "step_land_heading_hold",
                 )
             self._publish_step_aux(True)
             return (
-                STEP_JUMP_FORWARD_SPEED_M_S,
+                self._step_motion.jump_speed,
                 heading_angular,
                 "step_jump_heading_hold",
             )
@@ -5269,7 +5263,7 @@ class WheelLegRaceNode(Node):
                 return 0.0, 0.0, "step_recover_stop"
             self._publish_step_aux(False)
             return (
-                STEP_JUMP_FORWARD_SPEED_M_S * STEP_LANDING_SPEED_SCALE,
+                self._step_motion.jump_speed * STEP_LANDING_SPEED_SCALE,
                 self._step_jump_heading_angular(now, "land"),
                 "step_land_heading_hold",
             )
@@ -5363,7 +5357,7 @@ class WheelLegRaceNode(Node):
                 (255, 255, 255),
             ),
             (
-                f"跳高 {STEP_JUMP_MIN_HEIGHT_M:.2f}->{STEP_JUMP_MAX_HEIGHT_M:.2f}m  提前量 {STEP_JUMP_TRIGGER_LEAD_M:.3f}m",
+                f"跳高 {STEP_JUMP_MIN_HEIGHT_M:.2f}->{STEP_JUMP_MAX_HEIGHT_M:.2f}m  提前量 {self._step_motion.trigger_lead:.3f}m",
                 (255, 220, 120),
             ),
         ]
@@ -5502,7 +5496,7 @@ class WheelLegRaceNode(Node):
 
         if ENABLE_MOTION:
             # Critical: do NOT use the race acceleration limiter here.
-            # The tested controller assumes exact 0.50 m/s when integrating commanded distance.
+            # The approach integrates the requested speed directly.
             self._publish_command(linear, angular)
             self._last_command = (linear, angular)
         else:
