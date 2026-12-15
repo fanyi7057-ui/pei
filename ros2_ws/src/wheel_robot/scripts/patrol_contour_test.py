@@ -745,7 +745,8 @@ class PatrolTestNode(base.WheelLegRaceNode):
             recorder.submit(frame, None, dict(
                 _tuning=self.patrol_tuning, capture_monotonic=captured,
                 control_monotonic=time.monotonic(), sequence=seq, source="step",
-                mode=mode, phase="STEP", cmd_v=self._last_command[0], cmd_w=self._last_command[1],
+                mode=mode, phase="STEP", odom_v=getattr(self, "_patrol_odom_v", ""),
+                cmd_v=self._last_command[0], cmd_w=self._last_command[1],
                 **self._step_diagnostics()))
 
     def _record_active_step_frame(self, linear, angular, mode, now):

@@ -10,7 +10,9 @@ STEP_CHECK_SPEED_M_S = 0.18
 DEPTH_LOSS_HOLD_S = 1.50
 ALIGN_EDGE_RAD = 0.16
 ALIGN_OFFSET_M = 0.09
-MIN_TAKEOFF_SPEED = 0.25
+MIN_TAKEOFF_SPEED = 0.20
+MAX_EXTRA_RUN_S = 0.90
+MIN_PROGRESS_SPEED = 0.10
 MAX_YAW_DRIFT = 0.14
 
 
@@ -29,7 +31,7 @@ class StepBridge:
         self.node = node
         self.base = base
         if not node._step_motion.direct_jump:
-            raise ValueError("跳台启动参数不匹配，需同时更新 J5 主控与跳台模块")
+            raise ValueError("跳台启动参数不匹配，需同时更新 J6 主控与跳台模块")
         self.reset()
 
     def reset(self):
@@ -49,7 +51,7 @@ class StepBridge:
         self._masked_source = None
         n._reset_seek_roundabout_progress()
         n.vision.reset_tracking()
-        n.get_logger().warn(f"PATROL_STEP_ARM J5 li-5.11 lap={self.lap+1} 接管上限={STEP_ENTRY_MAX_M:.2f}m")
+        n.get_logger().warn(f"PATROL_STEP_ARM J6 li-5.11 lap={self.lap+1} 接管上限={STEP_ENTRY_MAX_M:.2f}m")
 
     def _clear_candidates(self):
         n = self.node
@@ -243,7 +245,7 @@ class StepBridge:
             n._wait_for_operator("台阶锁定失败")
         else:
             self.checking = False
-            n.get_logger().warn(f"PATROL_STEP_CONFIRMED J5 d={det.distance:.3f}m "
+            n.get_logger().warn(f"PATROL_STEP_CONFIRMED J6 d={det.distance:.3f}m "
                                 f"{n._step_aux_confirm_reason}")
         return True
 
@@ -272,17 +274,47 @@ class StepBridge:
                 det = n._latest_step_detection
                 mismatch = (self.depth_status(now) in ("candidate", "too_close")
                             and det.pose_valid and not self.aligned(det))
-                n.get_logger().warn(f"STEP_TAKEOFF_CHECK speed={speed:.3f} travel={travel:.3f} "
-                                    f"drift={drift:.3f} mismatch={mismatch}")
-                if (not math.isfinite(speed) or speed < MIN_TAKEOFF_SPEED
-                        or travel < .65 * n._step_target_travel or mismatch):
-                    n._wait_for_operator("跳台速度、行程或对准复核失败")
+                minimum = n._step_target_travel - (
+                    self.base.STEP_POSITION_TOLERANCE_M + n._step_motion.trigger_lead)
+                limit = n._step_run_limit
+                remaining = minimum - travel
+                status = (f"speed={speed:.3f} travel={travel:.3f} need={minimum:.3f} "
+                          f"drift={drift:.3f} mismatch={mismatch}")
+                reason = None
+                if mismatch:
+                    reason = "台阶姿态偏离"
+                elif travel < 0.:
+                    reason = "里程显示后退"
+                elif not math.isfinite(speed) or speed < MIN_PROGRESS_SPEED:
+                    reason = "无可靠前进速度"
+                elif now >= limit:
+                    reason = "补足行程超时"
+                elif n._step_run_extended and now - n._step_progress_at >= .25 and travel - n._step_progress_m < .015:
+                    reason = "补跑里程没有持续增加"
+                elif remaining > 0.:
+                    if not n._step_run_extended or now - n._step_progress_at >= .25:
+                        n._step_progress_at, n._step_progress_m = now, travel
+                    # Continue in the existing run state. Never move the hard limit.
+                    if not n._step_run_extended:
+                        n.get_logger().warn("STEP_RUN_EXTEND " + status)
+                        n._step_run_extended = True
+                    n._step_deadline = min(limit, now + .025)
+                elif speed < MIN_TAKEOFF_SPEED:
+                    reason = "起跳速度不足"
+                if reason:
+                    n._wait_for_operator(reason + " " + status)
                     return True
+                if remaining <= 0.:
+                    n.get_logger().warn("STEP_TAKEOFF_CHECK " + status)
         if n._step_state in ("POST_HEADING", "POST_FORWARD") and (
                 not n._camera_healthy or now-n._latest_frame_time > n.patrol_tuning.image_timeout_seconds):
             n._wait_for_operator("落地后相机超时")
             return True
+        previous = n._step_state
         _, _, mode = n._run_active_step_cycle(now)
+        if previous != "TAKEOFF_RUN" and n._step_state == "TAKEOFF_RUN":
+            n._step_run_limit = n._step_deadline + MAX_EXTRA_RUN_S
+            n._step_run_extended = False
         if n._step_state in ("STOPPED", "CALIB_HOLD", "WAIT_TOPIC"):
             n._wait_for_operator("跳台异常 " + mode)
         elif n._step_done_this_lap and not n._step_active():

@@ -112,3 +112,43 @@ def test_stationary_or_off_axis_blocks_jump(rig, speed, yaw):
     assert n.step_bridge.interrupted
     assert n._last_command == (0., 0.)
     n._publish_step_aux.assert_called_with(False)
+
+
+@pytest.mark.parametrize("distance,travel,speed", [(.69,.086,.278),(.51,.101,.277),(.55,-.101,.092)])
+def test_j5_measured_run_cases(rig, distance, travel, speed):
+    n = rig
+    approach(n, distance)
+    for _ in range(45):
+        _tick(n)
+        if n._step_state == "TAKEOFF_RUN":
+            break
+    n._patrol_odom_v = speed
+    n._odom_snapshot = lambda: (travel, 0., 0.)
+    n.clock = n._last_odom_time = n._step_deadline
+    assert n.step_bridge.tick(n.clock)
+    if travel < 0:
+        assert n.step_bridge.interrupted
+        return
+    assert n._step_state == "TAKEOFF_RUN"
+    for _ in range(22):
+        travel += .05 * .55
+        _tick(n)
+        if n._step_state == "JUMP":
+            break
+    assert n._step_state == "JUMP"
+
+
+def test_no_unbounded_extension(rig):
+    n = rig
+    _start_approach(n)
+    for _ in range(45):
+        _tick(n)
+        if n._step_state == "TAKEOFF_RUN":
+            break
+    n._odom_snapshot = lambda: (.12, 0., 0.)
+    for _ in range(25):
+        advance(n)
+        n.step_bridge.tick(n.clock)
+        if n.step_bridge.interrupted:
+            break
+    assert n.step_bridge.interrupted and n._last_command == (0., 0.)
