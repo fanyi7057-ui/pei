@@ -5075,7 +5075,7 @@ class WheelLegRaceNode(Node):
         self.get_logger().warn("台阶跳跃完成并恢复完毕：本圈镜头偏移已关闭，后续固定为0；重新交还给视觉循迹")
 
     def _trigger_takeoff(self, now, reason):
-        if self._step_motion.direct_jump:
+        if self._step_motion.direct_jump and self._step_motion.takeoff_seconds <= 0.:
             self._step_begin_jump(now)
             self._publish_step_aux(True)
             return self._step_motion.jump_speed, 0.0, "step_jump_early_pulse"
@@ -5172,10 +5172,6 @@ class WheelLegRaceNode(Node):
                     self._step_remaining,
                 )
             )
-            if self._step_motion.direct_jump:
-                self._step_yaw_error = 0.0
-                self._publish_step_aux(False)
-                return approach_speed, 0.0, "step_approach_tested"
             heading_angular = self._step_approach_heading_angular(now)
             self._publish_step_aux(False)
             return approach_speed, heading_angular, "step_approach_heading_hold"

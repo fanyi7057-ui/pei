@@ -22,7 +22,8 @@ def rig(monkeypatch):
     n._step_jump_confirm_event = threading.Event()
     n._step_depth_history = deque(maxlen=10)
     n._frame_lock = threading.Lock()
-    n._odom_snapshot = lambda: (0., 0., 0.)
+    n._patrol_odom_v = .55
+    n._odom_snapshot = lambda: (getattr(n, "_step_commanded_traveled", 0.), 0., 0.)
     n._last_command = (0., 0.)
     n._camera_healthy = True
     n._latest_frame = np.full((480, 640, 3), 240, dtype=np.uint8)
@@ -85,7 +86,7 @@ def test_jump_to_patrol_rearms_only_after_lap_change(rig, line):
         assert bridge.tick(n.clock)
         if n._step_done_this_lap:
             break
-    assert "TAKEOFF_RUN" not in states
+    assert "TAKEOFF_RUN" in states
     assert {"APPROACH","JUMP","LAND","POST_HEADING","POST_FORWARD"} <= states
     assert n._step_done_this_lap and n._last_command == (0., 0.)
     assert n._step_last_mode == ("step_post_line_reacquired" if line else "step_post_find_line_timeout_resume")
@@ -237,14 +238,14 @@ def test_turn_exit_retains_patrol_then_locks_on_three_good_samples(rig):
         assert n.step_bridge.checking and n._step_state == "IDLE"
         assert n._step_aux_confirm_frames == 0
     n._publish_command.assert_not_called()
-    for expected in (1, 2):
+    for expected in (0, 0, 1, 2):
         assert not sample(n, distance=.99, edge_angle_rad=.16)
         assert n._step_aux_confirm_frames == expected
     assert sample(n, distance=.98, edge_angle_rad=.16)
     assert n._step_state == "LOCKED"
 
 
-def test_black_line_alternative_requires_real_near_mid_support(rig):
+def test_black_line_alone_cannot_authorize_takeoff(rig):
     n = rig
     set_line(n, -.5, .1)
     for _ in range(7):
@@ -252,17 +253,17 @@ def test_black_line_alternative_requires_real_near_mid_support(rig):
     set_line(n)
     for _ in range(2):
         assert not sample(n, pose_valid=False)
-    assert sample(n, pose_valid=False)
-    assert n._step_state == "LOCKED"
+    assert not sample(n, pose_valid=False)
+    assert n._step_state == "IDLE"
 
 
-def test_stable_depth_only_needs_fresh_duration_and_no_conflict(rig):
+def test_stable_depth_only_cannot_authorize_takeoff(rig):
     for _ in range(20):
         assert not sample(rig, pose_valid=False)
     for _ in range(9):
         if sample(rig, pose_valid=False):
             break
-    assert rig._step_state == "LOCKED" and "fallback=1" in rig._step_aux_confirm_reason
+    assert rig._step_state == "IDLE"
 
 
 def test_repeated_header_late_frame_and_duplicate_timer_do_not_vote(rig):
@@ -290,7 +291,7 @@ def test_failed_auxiliary_vote_decays_before_new_confirmation(rig, bad):
         assert not sample(rig)
     assert rig._step_aux_confirm_frames == 2
     assert not sample(rig, **bad)
-    assert rig._step_aux_confirm_frames == 1
+    assert rig._step_aux_confirm_frames == (0 if "edge_angle_rad" in bad else 1)
     assert not sample(rig)
     assert rig._step_state == "IDLE"
 

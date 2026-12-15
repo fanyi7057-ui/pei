@@ -14,7 +14,6 @@ def _tick(n, at=None):
     n._publish_step_aux.reset_mock()
     n._publish_command.reset_mock()
     assert n.step_bridge.tick(n.clock)
-    assert n._step_state != "TAKEOFF_RUN"
     n._publish_step_aux.assert_called_once_with(n._step_state == "JUMP")
     n._publish_command.assert_called_once_with(*n._last_command)
     return n._last_command
@@ -41,11 +40,10 @@ def _check_stage(n, state, speed, duration):
     assert n._step_state != state
 
 
-def test_511_command_integral_triggers_jump_without_extra_run_and_hands_back(rig):
+def test_511_command_integral_triggers_jump_with_delayed_run_and_hands_back(rig):
     n = rig
     _start_approach(n)
-    # The rig refreshes odometry without moving it. Only commanded travel can
-    # reach the trigger, even though the controller still requires fresh odom.
+    # Command integral starts the final timed run.
     trigger = .80 - .15 - .015 - .055
     traveled = speed = 0.
     while traveled + .70 * .05 < trigger:
@@ -64,7 +62,7 @@ def test_511_command_integral_triggers_jump_without_extra_run_and_hands_back(rig
     assert n._step_trigger_traveled == pytest.approx(.5795)
     assert _tick(n, before + .001 / speed) == pytest.approx((.60, 0.))
     assert n._step_trigger_traveled == pytest.approx(.5805)
-    assert n._step_odom_traveled == pytest.approx(0.)
+    _check_stage(n, "TAKEOFF_RUN", .60, .10)
     _check_stage(n, "JUMP", .60, .20)
     _check_stage(n, "LAND", .36, .50)
     _check_stage(n, "POST_HEADING", .12, 1.)
@@ -77,13 +75,13 @@ def test_511_command_integral_triggers_jump_without_extra_run_and_hands_back(rig
 
 @pytest.mark.parametrize("imu_age,source,target", [
     (.01, "imu", -.20),
-    (.60, "odom", .30),
+    (.60, "odom", .03),
 ])
 def test_511_heading_captured_at_takeoff_not_at_lock(rig, imu_age, source, target):
     n = rig
     _start_approach(n)
     # Use distinct headings at lock, on the IMU and on the odometer.
-    n._odom_snapshot = lambda: (0., 0., .30)
+    n._odom_snapshot = lambda: (n._step_commanded_traveled, 0., .03)
     n._imu_yaw = -.20
     for _ in range(40):
         n._last_imu_time = n.clock + .05 - imu_age
@@ -95,6 +93,22 @@ def test_511_heading_captured_at_takeoff_not_at_lock(rig, imu_age, source, targe
     assert n._step_jump_target_yaw == pytest.approx(target)
     # Opposite drifts ensure the correction uses the selected sensor.
     n._imu_yaw = -.15
-    n._odom_snapshot = lambda: (0., 0., .25)
+    n._odom_snapshot = lambda: (0., 0., -.02)
     expected_turn = -.06 if source == "imu" else .06
     assert _tick(n) == pytest.approx((.60, expected_turn))
+
+
+@pytest.mark.parametrize("speed,yaw", [(0., 0.), (.6, .3)])
+def test_stationary_or_off_axis_blocks_jump(rig, speed, yaw):
+    n = rig
+    _start_approach(n)
+    while n._step_state == "APPROACH":
+        _tick(n)
+    n._patrol_odom_v = speed
+    n._odom_snapshot = lambda: (.56, 0., yaw)
+    _tick_time = n._step_deadline
+    n.clock = n._last_odom_time = _tick_time
+    assert n.step_bridge.tick(n.clock)
+    assert n.step_bridge.interrupted
+    assert n._last_command == (0., 0.)
+    n._publish_step_aux.assert_called_with(False)

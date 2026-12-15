@@ -8,12 +8,16 @@ from types import SimpleNamespace
 STEP_ENTRY_MAX_M = 1.05
 STEP_CHECK_SPEED_M_S = 0.18
 DEPTH_LOSS_HOLD_S = 1.50
+ALIGN_EDGE_RAD = 0.16
+ALIGN_OFFSET_M = 0.09
+MIN_TAKEOFF_SPEED = 0.25
+MAX_YAW_DRIFT = 0.14
 
 
 def li_511_motion(base):
     # Effective values in the donor's icn.yaml, not the Python defaults.
     return base.StepMotion(approach_speed=0.70, jump_speed=0.60, trigger_lead=0.055,
-                           takeoff_seconds=0.0, direct_jump=True)
+                           takeoff_seconds=0.10, direct_jump=True)
 
 
 class StepBridge:
@@ -25,7 +29,7 @@ class StepBridge:
         self.node = node
         self.base = base
         if not node._step_motion.direct_jump:
-            raise ValueError("跳台启动参数不匹配，需同时更新 J4 主控与跳台模块")
+            raise ValueError("跳台启动参数不匹配，需同时更新 J5 主控与跳台模块")
         self.reset()
 
     def reset(self):
@@ -45,7 +49,7 @@ class StepBridge:
         self._masked_source = None
         n._reset_seek_roundabout_progress()
         n.vision.reset_tracking()
-        n.get_logger().warn(f"PATROL_STEP_ARM J4 li-5.11 lap={self.lap+1} 接管上限={STEP_ENTRY_MAX_M:.2f}m")
+        n.get_logger().warn(f"PATROL_STEP_ARM J5 li-5.11 lap={self.lap+1} 接管上限={STEP_ENTRY_MAX_M:.2f}m")
 
     def _clear_candidates(self):
         n = self.node
@@ -178,6 +182,18 @@ class StepBridge:
             self.checking = False
         return False
 
+    @staticmethod
+    def aligned(det):
+        return (det.pose_valid and abs(det.edge_angle_rad) <= ALIGN_EDGE_RAD
+                and abs(det.lateral_offset_m) <= ALIGN_OFFSET_M)
+
+    def alignment_turn(self, current):
+        det = self.node._latest_step_detection
+        if (not det.pose_valid or not math.isfinite(det.edge_angle_rad)
+                or not math.isfinite(det.lateral_offset_m)):
+            return current
+        return self.base.step_pose_turn(det)
+
     def inspect(self, now):
         """One auxiliary vote per new depth/RGB pair, without a second RGB pass."""
         n = self.node
@@ -194,6 +210,13 @@ class StepBridge:
         line = SimpleNamespace(line_valid=black.valid and not black.rescue and not black.handoff,
                                confidence=black.confidence, near_error=black.near_error,
                                mid_error=black.mid_error)
+        if not self.aligned(det):
+            self._clear_support("align_pose")
+            if now >= self._next_log:
+                self._next_log = now + .4
+                n.get_logger().info(f"STEP_ALIGN pose={det.pose_valid} edge={det.edge_angle_rad:.3f} "
+                                    f"offset={det.lateral_offset_m:.3f} d={det.distance:.3f}")
+            return False
         if not n._step_aux_confirmation_ready(line, det, now, patrol=True):
             if now >= self._next_log:
                 self._next_log = now + .4
@@ -220,7 +243,7 @@ class StepBridge:
             n._wait_for_operator("台阶锁定失败")
         else:
             self.checking = False
-            n.get_logger().warn(f"PATROL_STEP_CONFIRMED J4 d={det.distance:.3f}m "
+            n.get_logger().warn(f"PATROL_STEP_CONFIRMED J5 d={det.distance:.3f}m "
                                 f"{n._step_aux_confirm_reason}")
         return True
 
@@ -234,6 +257,27 @@ class StepBridge:
         if (n._step_state in ("LOCKED", "APPROACH", "TAKEOFF_RUN") and not n._step_odom_fresh(now)):
             n._wait_for_operator("起跳前里程超时")
             return True
+        if n._step_state in ("APPROACH", "TAKEOFF_RUN"):
+            pose = n._odom_snapshot()
+            if pose is None or n._step_target_yaw is None or not math.isfinite(pose[2]):
+                n._wait_for_operator("跳台航向缺失")
+                return True
+            drift = abs(self.base.wrap_pi(pose[2] - n._step_target_yaw))
+            travel = n._step_forward_travel()
+            if not math.isfinite(drift + travel) or drift > MAX_YAW_DRIFT or travel >= n._step_target_travel + .04:
+                n._wait_for_operator("跳台航向偏离或超过助跑位置")
+                return True
+            if n._step_state == "TAKEOFF_RUN" and now >= n._step_deadline:
+                speed = getattr(n, "_patrol_odom_v", math.nan)
+                det = n._latest_step_detection
+                mismatch = (self.depth_status(now) in ("candidate", "too_close")
+                            and det.pose_valid and not self.aligned(det))
+                n.get_logger().warn(f"STEP_TAKEOFF_CHECK speed={speed:.3f} travel={travel:.3f} "
+                                    f"drift={drift:.3f} mismatch={mismatch}")
+                if (not math.isfinite(speed) or speed < MIN_TAKEOFF_SPEED
+                        or travel < .65 * n._step_target_travel or mismatch):
+                    n._wait_for_operator("跳台速度、行程或对准复核失败")
+                    return True
         if n._step_state in ("POST_HEADING", "POST_FORWARD") and (
                 not n._camera_healthy or now-n._latest_frame_time > n.patrol_tuning.image_timeout_seconds):
             n._wait_for_operator("落地后相机超时")

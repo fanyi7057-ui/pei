@@ -1232,6 +1232,7 @@ class PatrolTestNode(base.WheelLegRaceNode):
             if path.valid:
                 planned_target = min(planned_target, self.step_bridge.check_speed)
                 linear = min(linear, self.step_bridge.check_speed)
+                angular = self.step_bridge.alignment_turn(angular)
                 mode = "step_check_tracking"
             else:
                 planned_target = linear = angular = 0.
