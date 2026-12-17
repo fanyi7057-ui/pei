@@ -44,7 +44,8 @@ def _check_stage(n, state, speed, duration):
 def test_511_command_integral_triggers_jump_with_delayed_run_and_hands_back(rig):
     n = rig
     _start_approach(n)
-    # Command integral starts the final timed run.
+    # Check commanded approach separately with odometry initially lagging.
+    n._odom_snapshot = lambda: (min(.51, n._step_commanded_traveled), 0., 0.)
     trigger = .80 - .15 - .015 - .055
     traveled = speed = 0.
     while traveled + .70 * .05 < trigger:
@@ -63,6 +64,8 @@ def test_511_command_integral_triggers_jump_with_delayed_run_and_hands_back(rig)
     assert n._step_trigger_traveled == pytest.approx(.5795)
     assert _tick(n, before + .001 / speed) == pytest.approx((.60, 0.))
     assert n._step_trigger_traveled == pytest.approx(.5805)
+    n._odom_snapshot = lambda: (.54, 0., 0.)
+    _tick(n)
     _check_stage(n, "TAKEOFF_RUN", .60, n._step_motion.takeoff_seconds)
     _check_stage(n, "JUMP", .60, .20)
     _check_stage(n, "LAND", .36, .50)
@@ -186,7 +189,7 @@ def test_delay_with_moving_odometry(rig, delay, monkeypatch):
             if n._step_state == "JUMP":
                 break
         assert start is not None and n._step_state == "JUMP"
-        assert distance - .22 - 1e-8 <= x < distance - .11
+        assert distance - .27 - 1e-8 <= x < distance - .11
         if n.clock - start + 1e-8 < delay:
             assert x >= distance - .165 - 1e-8
         assert n._last_command == (.60, 0.)
@@ -212,7 +215,7 @@ def test_slow_start_then_measured_progress(rig, delay):
         _tick(n)
         if n._step_state == "JUMP":
             break
-    assert n._step_state == "JUMP" and x >= .29
+    assert n._step_state == "JUMP" and x >= .24
 
 
 @pytest.mark.parametrize("bad", [-.1, float("nan"), float("inf")])
@@ -294,15 +297,15 @@ def test_delay_starts_only_after_measured_threshold(rig, delay):
         if n._step_state == "TAKEOFF_RUN":
             break
     assert n._step_deadline is None
-    for x in (.43, .47, .51, .54, .57):
+    for x in (.43, .47, .49, .51, .529):
         _tick(n)
         assert n._step_deadline is None and n._step_state == "TAKEOFF_RUN"
-    x = .581
+    x = .531
     _tick(n)
     if delay:
         assert n._step_state == "TAKEOFF_RUN"
         end = n.clock + delay
-        x = .581 + (delay - .001) * .55
+        x = .531 + (delay - .001) * .55
         _tick(n, end - .001)
         assert n._step_state == "TAKEOFF_RUN"
         _tick(n, end)
@@ -341,3 +344,37 @@ def test_prolonged_stale_depth_clears_votes(rig):
         n.step_bridge.tick(n.clock)
     assert not n._step_depth_history and n._step_aux_confirm_frames == 0
     assert n._last_command == (0., 0.)
+
+
+@pytest.mark.parametrize("speed", [.03, .09, .19, .2, .72])
+def test_forward_speed_is_not_a_jump_threshold(rig, speed):
+    n = rig
+    _start_approach(n)
+    x = .531
+    n._odom_snapshot = lambda: (x, 0., 0.)
+    n._patrol_odom_v = speed
+    _tick(n)
+    assert n._step_state == "TAKEOFF_RUN"
+    x += speed * .04
+    _tick(n)
+    assert n._step_state == "JUMP"
+
+
+def test_recorded_183310_distance_and_timing(rig):
+    n = rig
+    approach(n, .87)
+    x = .1874
+    n._odom_snapshot = lambda: (x, 0., 0.)
+    for _ in range(60):
+        _tick(n)
+        if n._step_state == "TAKEOFF_RUN":
+            break
+    start = n.clock
+    for at, x, v in [(.20,.286,.53),(.40,.401,.66),(.60,.535,.69),
+                     (.662,.5799,.713),(.699,.6094,.711),(.729,.6248,.716)]:
+        n._patrol_odom_v = v
+        _tick(n, start+at)
+        assert n._step_state == "TAKEOFF_RUN"
+    x = .6473
+    _tick(n, start+.763)
+    assert n._step_state == "JUMP"

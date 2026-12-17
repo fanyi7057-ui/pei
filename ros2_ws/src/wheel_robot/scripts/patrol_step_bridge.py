@@ -10,10 +10,9 @@ STEP_CHECK_SPEED_M_S = 0.18
 DEPTH_LOSS_HOLD_S = 1.50
 ALIGN_EDGE_RAD = 0.16
 ALIGN_OFFSET_M = 0.09
-MIN_TAKEOFF_SPEED = 0.20
+TAKEOFF_ADVANCE_M = 0.05  # 提前开始计时的实测距离，单位米
 RUN_TIMEOUT_S = 1.00  # 从进入助跑算起，独立于用户延迟
 PROGRESS_WINDOW_S = 0.25
-MIN_PROGRESS_M = 0.015
 OVERRUN_M = 0.04
 MAX_YAW_DRIFT = 0.14
 DEPTH_HISTORY_GRACE_S = 0.30
@@ -24,7 +23,8 @@ def li_511_motion(base, *, takeoff_seconds=0.04):
     if not math.isfinite(takeoff_seconds) or takeoff_seconds < 0:
         raise ValueError("takeoff_seconds 必须为非负有限秒数")
     return base.StepMotion(approach_speed=0.70, jump_speed=0.60, trigger_lead=0.055,
-                           takeoff_seconds=takeoff_seconds, patrol_takeoff=True)
+                           takeoff_seconds=takeoff_seconds, patrol_takeoff=True,
+                           measured_advance_m=TAKEOFF_ADVANCE_M)
 
 
 class StepBridge:
@@ -36,7 +36,7 @@ class StepBridge:
         self.node = node
         self.base = base
         if not node._step_motion.patrol_takeoff:
-            raise ValueError("跳台启动参数不匹配，需同时更新 J8 主控与跳台模块")
+            raise ValueError("跳台启动参数不匹配，需同时更新 J9 主控与跳台模块")
         self.reset()
 
     def reset(self):
@@ -56,7 +56,7 @@ class StepBridge:
         self._masked_source = None
         n._reset_seek_roundabout_progress()
         n.vision.reset_tracking()
-        n.get_logger().warn(f"PATROL_STEP_ARM J8 li-5.11 lap={self.lap+1} 接管上限={STEP_ENTRY_MAX_M:.2f}m "
+        n.get_logger().warn(f"PATROL_STEP_ARM J9 li-5.11 lap={self.lap+1} 接管上限={STEP_ENTRY_MAX_M:.2f}m "
                             f"delay={n._step_motion.takeoff_seconds:.3f}s run_limit={RUN_TIMEOUT_S:.2f}s")
 
     def _clear_candidates(self):
@@ -260,13 +260,13 @@ class StepBridge:
             n._wait_for_operator("台阶锁定失败")
         else:
             self.checking = False
-            n.get_logger().warn(f"PATROL_STEP_CONFIRMED J8 d={det.distance:.3f}m "
+            n.get_logger().warn(f"PATROL_STEP_CONFIRMED J9 d={det.distance:.3f}m "
                                 f"{n._step_aux_confirm_reason}")
         return True
 
     def _update_delay(self, now, travel):
         n = self.node
-        minimum = n._step_target_travel - n._step_motion.trigger_margin
+        minimum = n._step_motion.delay_distance(n._step_target_travel)
         if travel < minimum:
             self.delay_started = n._step_deadline = None
         elif self.delay_started is None:
@@ -305,23 +305,23 @@ class StepBridge:
         elif mismatch:
             reason = "台阶姿态偏离"
         elif now - self._progress_at >= PROGRESS_WINDOW_S:
-            if travel - self._progress_m < MIN_PROGRESS_M:
+            if travel <= self._progress_m:
                 reason = "助跑里程没有持续增加"
             self._progress_at, self._progress_m = now, travel
 
-        if reason is None and near_end and speed < MIN_TAKEOFF_SPEED:
-            reason = "已到起跳位置但速度不足"
+        if reason is None and self.delay_started is not None and speed == 0.:
+            reason = "已到起跳位置但底盘停住，停止前推"
         if reason:
             n._wait_for_operator(reason + " " + status)
             return True
 
-        if self.delay_started is not None and (due or near_end) and speed >= MIN_TAKEOFF_SPEED:
+        if self.delay_started is not None and (due or near_end):
             n._step_run_ready = True
             self.trigger = "delay" if due else "position"
             self.delay_actual = now - self.delay_started
             n.get_logger().warn(f"STEP_TAKEOFF_CHECK trigger={self.trigger} "
                                 f"actual_delay={self.delay_actual:.3f} " + status)
-        elif not self._waiting_logged and (self.delay_started is None or due):
+        elif not self._waiting_logged and self.delay_started is None:
             n.get_logger().info("STEP_RUN_EXTEND " + status)
             self._waiting_logged = True
         return False

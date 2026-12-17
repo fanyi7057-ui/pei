@@ -9,7 +9,7 @@ export XAUTHORITY=/home/orangepi/.Xauthority
 export QT_X11_NO_MITSHM=1
 
 while true; do
-  printf '\n===== V16-J8 机器人菜单（li-5.11 跳台）=====\n工程：%s\n' "$TWO_ROOT"
+  printf '\n===== V16-J9 机器人菜单（li-5.11 跳台）=====\n工程：%s\n' "$TWO_ROOT"
   printf '1. 编译并检查本包环境（未编译偏航修复时必须先选）\n2. 视觉干跑：巡线/环岛/横道，不启动底盘\n3. 原地站立检查（沿用原站立程序）\n4. V16巡线＋环岛＋横道/终点测试（不跳台阶）\n5. 原比赛流程（含原台阶；共享底盘偏航发布修复）\n6. 查看本包环境与设备\n7. 视觉采集（1拍照／2自动跳台录像／3不跳台录像）\n8. 完整比赛（自动跳台＋巡线、环岛、横道、终点，不录像）\n0. 退出\n'
   read -r -p '请选择：' two_option || break
   case "$two_option" in

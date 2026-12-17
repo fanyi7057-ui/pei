@@ -2113,6 +2113,10 @@ class StepMotion:
     trigger_lead: float
     takeoff_seconds: float
     patrol_takeoff: bool = False
+    measured_advance_m: float = 0.
+
+    def delay_distance(self, target_travel: float) -> float:
+        return target_travel - self.trigger_margin - self.measured_advance_m
 
     @property
     def trigger_margin(self) -> float:
@@ -5138,7 +5142,7 @@ class WheelLegRaceNode(Node):
             jump_trigger_margin = self._step_motion.trigger_margin
             # If the chassis is ahead of the integral, do not miss the takeoff window.
             measured_ready = (self._step_motion.patrol_takeoff and
-                              self._step_odom_traveled >= self._step_target_travel - jump_trigger_margin)
+                              self._step_odom_traveled >= self._step_motion.delay_distance(self._step_target_travel))
             if measured_ready or self._step_remaining <= jump_trigger_margin:
                 # The live target is locked distance minus STEP_STOP_DISTANCE_M.
                 self._step_stop_reason = (
