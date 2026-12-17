@@ -16,10 +16,11 @@ PROGRESS_WINDOW_S = 0.25
 MIN_PROGRESS_M = 0.015
 OVERRUN_M = 0.04
 MAX_YAW_DRIFT = 0.14
+DEPTH_HISTORY_GRACE_S = 0.30
 
 
-# 菜单 8 和 7→2 的期望助跑延迟，单位秒。改后退出程序重新启动。
-def li_511_motion(base, *, takeoff_seconds=0.07):
+# 菜单 8 和 7→2 的实测行程达标后延迟，单位秒。改后退出程序重新启动。
+def li_511_motion(base, *, takeoff_seconds=0.04):
     if not math.isfinite(takeoff_seconds) or takeoff_seconds < 0:
         raise ValueError("takeoff_seconds 必须为非负有限秒数")
     return base.StepMotion(approach_speed=0.70, jump_speed=0.60, trigger_lead=0.055,
@@ -35,7 +36,7 @@ class StepBridge:
         self.node = node
         self.base = base
         if not node._step_motion.patrol_takeoff:
-            raise ValueError("跳台启动参数不匹配，需同时更新 J7 主控与跳台模块")
+            raise ValueError("跳台启动参数不匹配，需同时更新 J8 主控与跳台模块")
         self.reset()
 
     def reset(self):
@@ -55,7 +56,7 @@ class StepBridge:
         self._masked_source = None
         n._reset_seek_roundabout_progress()
         n.vision.reset_tracking()
-        n.get_logger().warn(f"PATROL_STEP_ARM J7 li-5.11 lap={self.lap+1} 接管上限={STEP_ENTRY_MAX_M:.2f}m "
+        n.get_logger().warn(f"PATROL_STEP_ARM J8 li-5.11 lap={self.lap+1} 接管上限={STEP_ENTRY_MAX_M:.2f}m "
                             f"delay={n._step_motion.takeoff_seconds:.3f}s run_limit={RUN_TIMEOUT_S:.2f}s")
 
     def _clear_candidates(self):
@@ -63,6 +64,9 @@ class StepBridge:
         self.checking = False
         self._last_stamp = None
         self._last_used = None
+        self.delay_started = None
+        self.trigger = ""
+        self.delay_actual = None
         self._lost_since = None
         self._next_log = 0.
         self._depth_delay = 0.
@@ -116,8 +120,11 @@ class StepBridge:
             self._last_stamp = key
         # Two depth callbacks may run before the next RGB/control cycle.
         # A missed detection must still break the old confirmation history.
-        if self.checking and not det.detected:
-            self._clear_support("no_step")
+        if self.checking:
+            if not det.detected:
+                self._clear_support("no_step")
+            elif self._lost_since is not None and time.monotonic() - self._lost_since > DEPTH_HISTORY_GRACE_S:
+                self._clear_support("depth_gap")
         self._depth_delay = delay
         return True
 
@@ -172,9 +179,12 @@ class StepBridge:
         if status == "stale" or (self.checking and status in ("no_step", "invalid")):
             if self._lost_since is None:
                 self._lost_since = now
-                self._clear_support(status)
                 n.get_logger().warn(f"PATROL_STEP_DEPTH_HOLD reason={status} age={self.age(now):.3f} "
                                     f"rejected={self.reject_count} last={self.last_reject}")
+            # Stop immediately. Brief scheduling jitter may retain prior votes,
+            # but a stale observation can never vote or start a jump.
+            if status != "stale" or now - self._lost_since > DEPTH_HISTORY_GRACE_S:
+                self._clear_support(status)
             n._publish_zero()
             n._publish_jump_false_only()
             n.patrol_controller.last_command = (0., 0.)
@@ -250,9 +260,21 @@ class StepBridge:
             n._wait_for_operator("台阶锁定失败")
         else:
             self.checking = False
-            n.get_logger().warn(f"PATROL_STEP_CONFIRMED J7 d={det.distance:.3f}m "
+            n.get_logger().warn(f"PATROL_STEP_CONFIRMED J8 d={det.distance:.3f}m "
                                 f"{n._step_aux_confirm_reason}")
         return True
+
+    def _update_delay(self, now, travel):
+        n = self.node
+        minimum = n._step_target_travel - n._step_motion.trigger_margin
+        if travel < minimum:
+            self.delay_started = n._step_deadline = None
+        elif self.delay_started is None:
+            self.delay_started = now
+            n._step_deadline = now + n._step_motion.takeoff_seconds
+            n.get_logger().info(f"STEP_DELAY_START travel={travel:.3f} need={minimum:.3f} "
+                                f"delay={n._step_motion.takeoff_seconds:.3f}")
+        return minimum
 
     def _stop_or_arm_jump(self, now, travel, drift):
         """Return True only on a stop. Otherwise the controller continues or jumps."""
@@ -260,14 +282,14 @@ class StepBridge:
         n._step_run_ready = False
         elapsed = now - self._run_started
         speed = getattr(n, "_patrol_odom_v", math.nan)
-        minimum = n._step_target_travel - n._step_motion.trigger_margin
+        minimum = self._update_delay(now, travel)
         n._step_odom_traveled = n._step_trigger_traveled = travel
         n._step_remaining = n._step_target_travel - travel
         # Reserve one control period before the absolute overrun stop.
         reserve = max(self.base.STEP_POSITION_TOLERANCE_M,
                       max(speed, n._step_motion.jump_speed) / self.base.CONTROL_RATE - OVERRUN_M)
         near_end = travel >= n._step_target_travel - reserve
-        due = now >= n._step_deadline
+        due = n._step_deadline is not None and now >= n._step_deadline
         det = n._latest_step_detection
         mismatch = (self.depth_status(now) in ("candidate", "too_close")
                     and det.pose_valid and not self.aligned(det))
@@ -293,14 +315,15 @@ class StepBridge:
             n._wait_for_operator(reason + " " + status)
             return True
 
-        if due or near_end:
-            if travel >= minimum and speed >= MIN_TAKEOFF_SPEED:
-                n._step_run_ready = True
-                trigger = "position" if not due else ("progress" if self._waiting_logged else "delay")
-                n.get_logger().warn(f"STEP_TAKEOFF_CHECK trigger={trigger} " + status)
-            elif not self._waiting_logged:
-                n.get_logger().warn("STEP_RUN_EXTEND " + status)
-                self._waiting_logged = True
+        if self.delay_started is not None and (due or near_end) and speed >= MIN_TAKEOFF_SPEED:
+            n._step_run_ready = True
+            self.trigger = "delay" if due else "position"
+            self.delay_actual = now - self.delay_started
+            n.get_logger().warn(f"STEP_TAKEOFF_CHECK trigger={self.trigger} "
+                                f"actual_delay={self.delay_actual:.3f} " + status)
+        elif not self._waiting_logged and (self.delay_started is None or due):
+            n.get_logger().info("STEP_RUN_EXTEND " + status)
+            self._waiting_logged = True
         return False
 
     def tick(self, now):
@@ -339,6 +362,8 @@ class StepBridge:
             self._progress_at = now
             self._progress_m = n._step_forward_travel()
             self._waiting_logged = False
+            self.delay_started = None
+            self._update_delay(now, self._progress_m)
         if n._step_state in ("STOPPED", "CALIB_HOLD", "WAIT_TOPIC"):
             n._wait_for_operator("跳台异常 " + mode)
         elif n._step_done_this_lap and not n._step_active():

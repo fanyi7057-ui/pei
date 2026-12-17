@@ -132,7 +132,7 @@ def test_j5_measured_run_cases(rig, distance, travel, speed):
         if n._step_state == "TAKEOFF_RUN":
             break
     n._patrol_odom_v = speed
-    n.clock = n._last_odom_time = n._step_deadline
+    n.clock = n._last_odom_time = n.clock + .10
     assert n.step_bridge.tick(n.clock)
     if travel < 0:
         assert n.step_bridge.interrupted
@@ -280,3 +280,64 @@ def test_measured_distance_can_start_run_ahead_of_integral(rig):
     n._odom_snapshot = lambda: (.64, 0., 0.)
     _tick(n)
     assert n._step_state == "JUMP"
+
+
+@pytest.mark.parametrize("delay", [0., .04, .07])
+def test_delay_starts_only_after_measured_threshold(rig, delay):
+    n = rig
+    n._step_motion = li_511_motion(n.step_bridge.base, takeoff_seconds=delay)
+    _start_approach(n)
+    x = .40
+    n._odom_snapshot = lambda: (x, 0., 0.)
+    for _ in range(50):
+        _tick(n)
+        if n._step_state == "TAKEOFF_RUN":
+            break
+    assert n._step_deadline is None
+    for x in (.43, .47, .51, .54, .57):
+        _tick(n)
+        assert n._step_deadline is None and n._step_state == "TAKEOFF_RUN"
+    x = .581
+    _tick(n)
+    if delay:
+        assert n._step_state == "TAKEOFF_RUN"
+        end = n.clock + delay
+        x = .581 + (delay - .001) * .55
+        _tick(n, end - .001)
+        assert n._step_state == "TAKEOFF_RUN"
+        _tick(n, end)
+    assert n._step_state == "JUMP"
+    assert n.step_bridge.trigger == "delay"
+    assert n.step_bridge.delay_actual == pytest.approx(delay)
+
+
+def test_brief_stale_depth_holds_without_voting_or_forgetting(rig):
+    n = rig
+    for _ in range(4):
+        advance(n)
+        n._on_step_detection(observation())
+        assert not n.step_bridge.inspect(n.clock)
+    assert n._step_aux_confirm_frames == 2
+    n.step_bridge._depth_delay = .45
+    for _ in range(2):
+        advance(n)
+    assert n.step_bridge.tick(n.clock)
+    assert n._last_command == (0., 0.) and n._step_aux_confirm_frames == 2
+    advance(n)
+    n._on_step_detection(observation())
+    assert n.step_bridge.inspect(n.clock)
+    assert n._step_state == "LOCKED"
+
+
+def test_prolonged_stale_depth_clears_votes(rig):
+    n = rig
+    for _ in range(4):
+        advance(n)
+        n._on_step_detection(observation())
+        assert not n.step_bridge.inspect(n.clock)
+    assert n._step_aux_confirm_frames == 2
+    for _ in range(18):
+        advance(n)
+        n.step_bridge.tick(n.clock)
+    assert not n._step_depth_history and n._step_aux_confirm_frames == 0
+    assert n._last_command == (0., 0.)

@@ -46,7 +46,8 @@ class PatrolRecorder:
                 fields=['video_frame','capture_monotonic','control_monotonic','sequence','source','mode','phase','reason','error','near','mid','far','far_bend','bend_slow','straight_limited','confidence','cmd_v','cmd_w','odom_v','queue_dropped','config_sha256','cw_stripes','cw_good_rows','cw_hits','cw_stop_count','cw_remaining','cw_block','cw_preview','cw_preview_hits','approach_main_status','approach_recovery','entry_pixels','mask_ms','events_ms','black_ms','road_ms','route_ms','contour_ms','select_ms','debug_ms','pre_brake','pre_reversal','entry_latched','step_state','step_detected','step_distance','step_align_frames','step_reason']
                 fields.extend(("step_height", "step_confidence", "step_pose_valid",
                                "step_edge_angle_rad", "step_lateral_offset_m", "step_depth_age_s",
-                               "step_depth_status", "step_rejected", "step_last_reject"))
+                               "step_depth_status", "step_rejected", "step_last_reject",
+                               "step_delay_requested_s", "step_delay_actual_s", "step_trigger", "step_travel_m"))
                 rows=csv.DictWriter(f,fieldnames=fields);rows.writeheader()
                 while not self.stop.is_set() or not self.queue.empty():
                     try:frame,debug,row=self.queue.get(timeout=.1)

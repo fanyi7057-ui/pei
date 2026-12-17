@@ -737,6 +737,10 @@ class PatrolTestNode(base.WheelLegRaceNode):
                     step_depth_status=bridge.depth_status(now),
                     step_rejected=bridge.reject_count, step_last_reject=bridge.last_reject,
                     step_align_frames=self._step_aux_confirm_frames,
+                    step_delay_requested_s=self._step_motion.takeoff_seconds,
+                    step_delay_actual_s=bridge.delay_actual,
+                    step_trigger=bridge.trigger,
+                    step_travel_m=self._step_odom_traveled if self._step_state in ("TAKEOFF_RUN","JUMP") else "",
                     step_reason=self._step_aux_confirm_reason)
 
     def _record_step_sample(self, frame, seq, captured, mode):

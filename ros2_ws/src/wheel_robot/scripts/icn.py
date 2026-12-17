@@ -4830,7 +4830,8 @@ class WheelLegRaceNode(Node):
             f"起跳姿势直线助跑，期望延迟 {self._step_motion.takeoff_seconds:.3f}s，{reason}",
         )
         self._step_run_ready = False
-        self._step_deadline = now + self._step_motion.takeoff_seconds
+        self._step_deadline = (None if self._step_motion.patrol_takeoff
+                               else now + self._step_motion.takeoff_seconds)
         self._step_stop_reason = (
             f"TAKEOFF_RUN {self._step_motion.takeoff_seconds:.2f}s v="
             f"{self._step_motion.jump_speed:.2f}m/s"
@@ -5186,9 +5187,10 @@ class WheelLegRaceNode(Node):
                     self._step_jump_heading_angular(now, "jump"),
                     "step_jump_after_takeoff_run",
                 )
-            remaining = max(0.0, self._step_deadline - now)
+            countdown = ("waiting_distance" if self._step_deadline is None
+                         else f"remaining={max(0., self._step_deadline - now):.3f}s")
             self._step_stop_reason = (
-                f"TAKEOFF_RUN remaining={remaining:.2f}s "
+                f"TAKEOFF_RUN {countdown} "
                 f"v={self._step_motion.jump_speed:.2f}m/s"
             )
             self._publish_step_aux(False)
