@@ -2112,7 +2112,11 @@ class StepMotion:
     jump_speed: float
     trigger_lead: float
     takeoff_seconds: float
-    direct_jump: bool = False
+    patrol_takeoff: bool = False
+
+    @property
+    def trigger_margin(self) -> float:
+        return STEP_POSITION_TOLERANCE_M + self.trigger_lead
 
 
 class WheelLegRaceNode(Node):
@@ -2182,7 +2186,7 @@ class WheelLegRaceNode(Node):
         self.create_subscription(Imu, STEP_IMU_TOPIC, self._on_imu, 20)
         self.create_subscription(
             StepDetection, STEP_DETECTION_TOPIC, self._on_step_detection,
-            1 if self._step_motion.direct_jump else 10
+            1 if self._step_motion.patrol_takeoff else 10
         )
         self.create_subscription(
             Bool, "/step/execute_jump", self._on_step_execute_jump, 10
@@ -2425,7 +2429,7 @@ class WheelLegRaceNode(Node):
             f"台阶接近{self._step_motion.approach_speed:.2f}，跳跃速度{self._step_motion.jump_speed:.2f}，"
             f"提前量{self._step_motion.trigger_lead:.3f}，额外助跑{self._step_motion.takeoff_seconds:.2f}s，"
             f"跳高{STEP_JUMP_MIN_HEIGHT_M:.2f}->{STEP_JUMP_MAX_HEIGHT_M:.2f}；"
-            f"手动确认跳跃={int(STEP_MANUAL_CONFIRM_BEFORE_JUMP and not self._step_motion.direct_jump)}"
+            f"手动确认跳跃={int(STEP_MANUAL_CONFIRM_BEFORE_JUMP and not self._step_motion.patrol_takeoff)}"
         )
 
     # ------------------------------ camera ---------------------------------
@@ -4823,22 +4827,23 @@ class WheelLegRaceNode(Node):
         self._step_jump_confirm_event.clear()
         self._set_step_state(
             "TAKEOFF_RUN",
-            f"起跳姿势直线助跑 {self._step_motion.takeoff_seconds:.2f}s：{reason}",
+            f"起跳姿势直线助跑，期望延迟 {self._step_motion.takeoff_seconds:.3f}s，{reason}",
         )
+        self._step_run_ready = False
         self._step_deadline = now + self._step_motion.takeoff_seconds
         self._step_stop_reason = (
             f"TAKEOFF_RUN {self._step_motion.takeoff_seconds:.2f}s v="
             f"{self._step_motion.jump_speed:.2f}m/s"
         )
         self.get_logger().warn(
-            "起跳助跑开始：保持起跳姿势、v=%.2fm/s、直线航向 %.2fs，然后自动跳跃"
+            "起跳助跑开始：保持起跳姿势、v=%.2fm/s、期望延迟 %.3fs"
             % (self._step_motion.jump_speed, self._step_motion.takeoff_seconds)
         )
 
     def _capture_step_jump_heading(self, now: float) -> None:
         """Use the takeoff IMU heading in 5.11, or the saved odometry target in legacy mode."""
         if (
-            not self._step_motion.direct_jump
+            not self._step_motion.patrol_takeoff
             and self._step_target_yaw is not None
             and self._step_yaw_source == "odom"
             and self._step_odom_fresh(now)
@@ -5075,10 +5080,7 @@ class WheelLegRaceNode(Node):
         self.get_logger().warn("台阶跳跃完成并恢复完毕：本圈镜头偏移已关闭，后续固定为0；重新交还给视觉循迹")
 
     def _trigger_takeoff(self, now, reason):
-        if self._step_motion.direct_jump and self._step_motion.takeoff_seconds <= 0.:
-            self._step_begin_jump(now)
-            self._publish_step_aux(True)
-            return self._step_motion.jump_speed, 0.0, "step_jump_early_pulse"
+        # Even zero delay must pass the patrol motion checks before a pulse.
         self._step_begin_takeoff_run(now, reason)
         self._publish_step_aux(False)
         return (self._step_motion.jump_speed, self._step_approach_heading_angular(now),
@@ -5089,9 +5091,7 @@ class WheelLegRaceNode(Node):
         state = self._step_state
 
         if state == "LOCKED":
-            if self._step_target_travel <= (
-                STEP_POSITION_TOLERANCE_M + self._step_motion.trigger_lead
-            ):
+            if self._step_target_travel <= self._step_motion.trigger_margin:
                 if self._request_manual_jump_confirm(now, "locked_target_too_short"):
                     return 0.0, 0.0, "step_wait_enter_to_jump"
                 return self._trigger_takeoff(now, "locked_target_too_short")
@@ -5107,8 +5107,7 @@ class WheelLegRaceNode(Node):
             return 0.0, 0.0, "step_approach_begin"
 
         if state == "APPROACH":
-            # 与 step_approach_test.py 一致：APPROACH 期间要求 /odom 新鲜，
-            # 但实际起跳触发距离使用 commanded=速度×时间。
+            # J7 以指令积分或实际行程进入助跑，发跳跃脉冲前单独核验里程。
             if not self._step_odom_fresh(now):
                 self._publish_step_aux(False)
                 self._step_stop_reason = "APPROACH 等待新鲜 /odom"
@@ -5135,14 +5134,14 @@ class WheelLegRaceNode(Node):
             self._step_trigger_traveled = traveled
             self._step_remaining = self._step_target_travel - traveled
 
-            jump_trigger_margin = (
-                STEP_POSITION_TOLERANCE_M
-                + self._step_motion.trigger_lead
-            )
-            if self._step_remaining <= jump_trigger_margin:
+            jump_trigger_margin = self._step_motion.trigger_margin
+            # If the chassis is ahead of the integral, do not miss the takeoff window.
+            measured_ready = (self._step_motion.patrol_takeoff and
+                              self._step_odom_traveled >= self._step_target_travel - jump_trigger_margin)
+            if measured_ready or self._step_remaining <= jump_trigger_margin:
                 # The live target is locked distance minus STEP_STOP_DISTANCE_M.
                 self._step_stop_reason = (
-                    "EARLY_JUMP_TRIGGER remaining=%.3f <= %.3f "
+                    "RUN_START remaining=%.3f margin=%.3f "
                     "(tol=%.3f lead=%.3f)"
                     % (
                         self._step_remaining,
@@ -5177,7 +5176,9 @@ class WheelLegRaceNode(Node):
             return approach_speed, heading_angular, "step_approach_heading_hold"
 
         if state == "TAKEOFF_RUN":
-            if now >= self._step_deadline:
+            # Patrol authorizes a pulse on the current sample. Menu 5 retains its timer.
+            ready = self._step_run_ready if self._step_motion.patrol_takeoff else now >= self._step_deadline
+            if ready:
                 self._step_begin_jump(now)
                 self._publish_step_aux(True)
                 return (

@@ -1,7 +1,8 @@
 """Exercise the 5.11 automatic step commands through the patrol timer, without ROS."""
 import pytest
 
-from test_patrol_step_bridge import rig, approach, advance
+from patrol_step_bridge import li_511_motion
+from test_patrol_step_bridge import rig, approach, advance, observation
 
 
 def _tick(n, at=None):
@@ -62,7 +63,7 @@ def test_511_command_integral_triggers_jump_with_delayed_run_and_hands_back(rig)
     assert n._step_trigger_traveled == pytest.approx(.5795)
     assert _tick(n, before + .001 / speed) == pytest.approx((.60, 0.))
     assert n._step_trigger_traveled == pytest.approx(.5805)
-    _check_stage(n, "TAKEOFF_RUN", .60, .10)
+    _check_stage(n, "TAKEOFF_RUN", .60, n._step_motion.takeoff_seconds)
     _check_stage(n, "JUMP", .60, .20)
     _check_stage(n, "LAND", .36, .50)
     _check_stage(n, "POST_HEADING", .12, 1.)
@@ -109,6 +110,12 @@ def test_stationary_or_off_axis_blocks_jump(rig, speed, yaw):
     _tick_time = n._step_deadline
     n.clock = n._last_odom_time = _tick_time
     assert n.step_bridge.tick(n.clock)
+    for _ in range(6):
+        if n.step_bridge.interrupted:
+            break
+        advance(n)
+        n.step_bridge.tick(n.clock)
+        assert n._step_state != "JUMP"
     assert n.step_bridge.interrupted
     assert n._last_command == (0., 0.)
     n._publish_step_aux.assert_called_with(False)
@@ -118,12 +125,13 @@ def test_stationary_or_off_axis_blocks_jump(rig, speed, yaw):
 def test_j5_measured_run_cases(rig, distance, travel, speed):
     n = rig
     approach(n, distance)
+    # The measured displacement already lagged the integral before the timer expired.
+    n._odom_snapshot = lambda: (travel, 0., 0.)
     for _ in range(45):
         _tick(n)
         if n._step_state == "TAKEOFF_RUN":
             break
     n._patrol_odom_v = speed
-    n._odom_snapshot = lambda: (travel, 0., 0.)
     n.clock = n._last_odom_time = n._step_deadline
     assert n.step_bridge.tick(n.clock)
     if travel < 0:
@@ -152,3 +160,123 @@ def test_no_unbounded_extension(rig):
         if n.step_bridge.interrupted:
             break
     assert n.step_bridge.interrupted and n._last_command == (0., 0.)
+
+
+@pytest.mark.parametrize("delay", [0., .03, .07, .10, .15, .20, .25, .40, .80, 1.5])
+def test_delay_with_moving_odometry(rig, delay, monkeypatch):
+    n = rig
+    n._step_motion = li_511_motion(n.step_bridge.base, takeoff_seconds=delay)
+    for rate, distance in [(30, .50), (30, .51), (30, .55), (30, .61), (30, .65),
+                           (30, .69), (30, .74), (30, .77), (30, .8), (30, 1.05),
+                           (15, .51), (15, .74), (15, 1.05)]:
+        n.vision.reset_course()
+        n.step_bridge.reset()
+        n._last_command = (0., 0.)
+        monkeypatch.setattr(n.step_bridge.base, "CONTROL_RATE", rate)
+        x = 0.
+        n._odom_snapshot = lambda: (x, 0., 0.)
+        approach(n, distance)
+        start = None
+        for _ in range(110):
+            n._patrol_odom_v = n._last_command[0]
+            x += n._patrol_odom_v / rate
+            _tick(n, n.clock + 1. / rate)
+            if n._step_state == "TAKEOFF_RUN" and start is None:
+                start = n.clock
+            if n._step_state == "JUMP":
+                break
+        assert start is not None and n._step_state == "JUMP"
+        assert distance - .22 - 1e-8 <= x < distance - .11
+        if n.clock - start + 1e-8 < delay:
+            assert x >= distance - .165 - 1e-8
+        assert n._last_command == (.60, 0.)
+
+
+@pytest.mark.parametrize("delay", [0., .07, .10, .30])
+def test_slow_start_then_measured_progress(rig, delay):
+    n = rig
+    n._step_motion = li_511_motion(n.step_bridge.base, takeoff_seconds=delay)
+    approach(n, .51)
+    x = .10
+    n._odom_snapshot = lambda: (x, 0., 0.)
+    for _ in range(40):
+        _tick(n)
+        if n._step_state == "TAKEOFF_RUN":
+            break
+    n._patrol_odom_v = .07
+    _tick(n, n.clock + .07)
+    assert n._step_state == "TAKEOFF_RUN"
+    n._patrol_odom_v = .45
+    for _ in range(14):
+        x += .05 * n._patrol_odom_v
+        _tick(n)
+        if n._step_state == "JUMP":
+            break
+    assert n._step_state == "JUMP" and x >= .29
+
+
+@pytest.mark.parametrize("bad", [-.1, float("nan"), float("inf")])
+def test_invalid_delay_rejected_before_motion(rig, bad):
+    with pytest.raises(ValueError):
+        li_511_motion(rig.step_bridge.base, takeoff_seconds=bad)
+
+
+@pytest.mark.parametrize("delay", [0., .07, .5])
+@pytest.mark.parametrize("failure", ["reverse", "angle", "overrun", "stale", "no_speed"])
+def test_timer_never_bypasses_guards(rig, delay, failure):
+    n = rig
+    n._step_motion = li_511_motion(n.step_bridge.base, takeoff_seconds=delay)
+    _start_approach(n)
+    for _ in range(40):
+        _tick(n)
+        if n._step_state == "TAKEOFF_RUN":
+            break
+    n._odom_snapshot = lambda: (.71 if failure == "overrun" else .64, 0., 0.)
+    advance(n)
+    if failure == "reverse":
+        n._patrol_odom_v = -.15
+    if failure == "angle":
+        n._on_step_detection(observation(edge_angle_rad=.42))
+    if failure == "stale":
+        n._last_odom_time -= 2.
+    if failure == "no_speed":
+        n._patrol_odom_v = 0.
+    assert n.step_bridge.tick(n.clock)
+    assert n.step_bridge.interrupted and n._last_command == (0., 0.)
+    assert not any(c.args[0] for c in n._publish_step_aux.call_args_list)
+
+
+@pytest.mark.parametrize("delay", [0., .07, .10, .8, 2.])
+def test_absolute_timeout_unchanged_by_delay(rig, delay):
+    n = rig
+    n._step_motion = li_511_motion(n.step_bridge.base, takeoff_seconds=delay)
+    _start_approach(n)
+    x = .01
+    n._odom_snapshot = lambda: (x, 0., 0.)
+    for _ in range(45):
+        _tick(n)
+        if n._step_state == "TAKEOFF_RUN":
+            break
+    started = n.clock
+    for i in range(1, 22):
+        advance(n)
+        x += .005
+        n._patrol_odom_v = .10
+        n.step_bridge.tick(n.clock)
+        if n.step_bridge.interrupted:
+            break
+    assert n.step_bridge.interrupted
+    assert 1. <= n.clock - started < 1.06
+    assert not any(c.args[0] for c in n._publish_step_aux.call_args_list)
+
+
+def test_measured_distance_can_start_run_ahead_of_integral(rig):
+    n = rig
+    _start_approach(n)
+    n._odom_snapshot = lambda: (.59, 0., 0.)
+    _tick(n)
+    assert n._step_state == "TAKEOFF_RUN"
+    assert n._step_commanded_traveled < .10
+    n._odom_snapshot = lambda: (.64, 0., 0.)
+    _tick(n)
+    assert n._step_state == "JUMP"
